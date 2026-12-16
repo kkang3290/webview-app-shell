@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "bridgeVersion": 1,
+  "name": "ShellBrowser",
+  "version": "1.0.0",
+  "permissions": [],
+  "methods": ["open"],
+  "platforms": {
+    "android": {
+      "className": "org.appshell.kit.browser.ShellBrowserPlugin",
+      "dependencies": ["androidx.browser:browser:1.8.0"]
+    },
+    "ios": { "className": "ShellBrowserPlugin" },
+    "desktop": {}
+  }
+}

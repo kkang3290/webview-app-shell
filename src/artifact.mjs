@@ -1,10 +1,9 @@
 // 可选 Artifact Service 客户端。建版本（已存在则复用）→ 逐个文件上传（同目标已就绪且 SHA-256
 // 相同则跳过，不同直接报错）→ 发布（不可变）→ 绑定环境的 stable 渠道 → 回读 latest 与 .sha256 校验。
-import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
-import { fail, log } from './util.mjs'
+import { fail, log, sha256File } from './util.mjs'
 
 export class ArtifactHttpError extends Error {
   constructor(message, status) {
@@ -39,10 +38,6 @@ export function resolveToken({ tokenEnv } = {}) {
   const value = process.env[tokenEnv]?.trim()
   if (!value) fail(`--token-env ${tokenEnv}：环境变量为空`)
   return value
-}
-
-export function fileSha256(file) {
-  return createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 }
 
 export function createClient(baseUrl, token, fetchImpl = fetch) {
@@ -81,7 +76,7 @@ async function ensureRelease(client, project, version, notes) {
 }
 
 async function ensureUpload(client, project, release, file) {
-  const sha256 = fileSha256(file.file)
+  const sha256 = sha256File(file.file)
   const existing = release.artifacts?.find(a =>
     a.platform === file.platform && a.architecture === file.architecture && a.format === file.format)
   if (existing?.status === 'ready') {
@@ -115,7 +110,7 @@ async function verifyLatest(client, project, environment, version, file) {
   const query = new URLSearchParams({ environment, channel: 'stable', platform: file.platform, architecture: file.architecture, format: file.format })
   const payload = await client.request(`/v1/projects/${enc(project)}/latest?${query}`)
   const resolved = payload.item?.artifacts?.[0]
-  const expected = fileSha256(file.file)
+  const expected = sha256File(file.file)
   if (payload.item?.version !== version || payload.item.artifacts.length !== 1 || resolved?.sha256 !== expected || !resolved.downloadUrl) {
     fail(`发布后回读不一致：${environment}/stable/${file.platform}/${file.architecture}/${file.format} 解析到 ${payload.item?.version ?? '无'}`)
   }

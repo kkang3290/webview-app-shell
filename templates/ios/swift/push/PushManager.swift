@@ -76,7 +76,8 @@ final class PushManager: NSObject, UNUserNotificationCenterDelegate, Notificatio
 
     private func opened(_ response: UNNotificationResponse) {
         guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
-        let payload = Self.payload(response.notification)
+        var payload = Self.payload(response.notification)
+        payload["openId"] = UUID().uuidString
         self.launchNotification = payload
         self.plugin?.emit("opened", payload)
     }

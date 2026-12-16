@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "bridgeVersion": 1,
+  "name": "ShellDownloads",
+  "version": "1.0.0",
+  "permissions": [],
+  "methods": ["enqueue", "get", "list", "pause", "resume", "cancel", "remove"],
+  "platforms": {
+    "android": { "className": "org.appshell.kit.downloads.ShellDownloadsPlugin" },
+    "ios": { "className": "ShellDownloadsPlugin", "backgroundSession": true },
+    "desktop": { "startup": true }
+  }
+}

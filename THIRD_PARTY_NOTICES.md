@@ -9,6 +9,9 @@
 | Capacitor（core / cli / android / ios） | npm 依赖、生成原生容器 | 保留上游许可证与版权 |
 | Electron / electron-builder | 桌面运行时下载、打包 | Electron/Chromium/Node 及打包依赖的第三方声明 |
 | Gradle wrapper | 本仓库包含 wrapper 脚本与 jar | Apache-2.0 脚本声明已保留；核验 jar 来源/摘要及分发要求 |
+| AndroidX Browser 1.8.0 | Android 应用内浏览器插件使用 Custom Tabs | 核对 AndroidX 版权与许可证声明 |
+| AndroidX Biometric 1.1.0 | Android 生物识别插件按需引入 | 核对 AndroidX 版权与许可证声明 |
+| ZXing Android Embedded 4.3.0 / ZXing Core 3.5.3 | Android 扫码插件按需引入 | 核对 Apache-2.0 许可证和上游 NOTICE |
 | RootEncoder | Android 屏幕 RTMPS 推流，按能力启用 | 核实所固定版本的许可证、NOTICE 和其传递依赖 |
 | HaishinKit | iOS 广播扩展推流，Swift Package | 核实固定版本与传递依赖的许可证 |
 | 极光 / 个推及厂商推送 SDK | Android 可选依赖 | SDK 授权、隐私披露、厂商分发及数据处理条款 |

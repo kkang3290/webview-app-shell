@@ -2,112 +2,130 @@ import Capacitor
 import CryptoKit
 import Foundation
 
-/// Web 产物热更新：下载 zip → sha256 校验 → 解压 → 切换服务目录。与 Android 的 WebBundleUpdater 同名同接口。
-/// 状态机与坏包防护在 WebBundleStore；切换发生在容器创建前（ShellWebViewController.instanceDescriptor）。
 @objc(WebBundleUpdaterPlugin)
 final class WebBundleUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     let identifier = "WebBundleUpdaterPlugin"
     let jsName = "WebBundleUpdater"
     let pluginMethods: [CAPPluginMethod] = [
-        CAPPluginMethod(name: "getInfo", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "notifyReady", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "install", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "activate", returnType: CAPPluginReturnPromise),
-    ]
+        "getInfo", "notifyReady", "install", "activate", "pending", "check", "history", "rollback"
+    ].map { CAPPluginMethod(name: $0, returnType: CAPPluginReturnPromise) }
 
     private enum Failure: Error { case http(Int), checksum, invalid(String) }
     private let queue = DispatchQueue(label: "appshell.webbundle", qos: .utility)
 
     override func load() {
-        guard AppShellConfig.hotUpdateApply == "next-launch" else { return }
-        self.queue.async { self.checkInBackground() }
+        if AppShellConfig.hotUpdateApply == "next-launch" { queue.async { _ = try? self.checkLatest() } }
     }
 
-    /// 查最新版 → 比当前新、不是坏包、没下过 → 下载校验解压，记为待启用。失败安静放弃，下次启动再试。
-    private func checkInBackground() {
-        guard let latestURL = URL(string: AppShellConfig.hotUpdateLatestURL),
-              let body = try? self.get(latestURL),
-              let latest = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let version = latest["version"] as? String, let raw = latest["url"] as? String,
-              WebBundleStore.isNewer(version, than: WebBundleStore.currentVersion),
-              !WebBundleStore.badVersions.contains(version), WebBundleStore.pendingVersion != version,
+    private func checkLatest() throws -> String {
+        let state = WebBundleStore.snapshot()
+        guard BundleState.isVersion(state.baked) else { return "no-baseline" }
+        guard let latestURL = URL(string: AppShellConfig.hotUpdateLatestURL) else { return "bad-url" }
+        let data = try get(latestURL)
+        guard let latest = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let version = latest["version"] as? String, BundleState.newer(version, state.current)
+        else { return "up-to-date" }
+        if state.blocked.contains(version) { return "known-bad" }
+        if let reason = BundleState.policy(latest, shell: WebBundleStore.shellVersion, bucket: WebBundleStore.bucket) {
+            WebBundleStore.change { if $0.pending == version { $0.pending = nil } }
+            return reason
+        }
+        if state.pending == version, WebBundleStore.valid(version) { return "already-installed" }
+        guard let raw = latest["url"] as? String, !raw.isEmpty,
               let url = URL(string: raw, relativeTo: latestURL)?.absoluteURL, url.scheme == "https",
-              let sums = try? self.get(URL(string: url.absoluteString + ".sha256")!),
-              let sha256 = Self.parseSha256(String(decoding: sums, as: UTF8.self))
-        else { return }
-        guard (try? self.install(url: url, version: version, sha256: sha256)) != nil else { return }
-        WebBundleStore.setPending(version)
-        WebBundleStore.prune(keeping: version)
+              let sums = URL(string: url.absoluteString + ".sha256") else { return "bad-url" }
+        guard let sha = Self.parseSha256(String(decoding: try get(sums), as: UTF8.self)) else { return "no-checksum" }
+        do {
+            _ = try install(url: url, version: version, sha256: sha)
+        } catch Failure.checksum { return "checksum-mismatch" }
+        catch WebBundleStore.Failure.contract { return "rejected" }
+        return WebBundleStore.stage(version, baseline: state.current) ? "installed" : "up-to-date"
     }
 
     static func parseSha256(_ body: String) -> String? {
-        let first = body.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }).first
-        guard let value = first, value.range(of: "^[0-9a-fA-F]{64}$", options: .regularExpression) != nil else { return nil }
-        return value.lowercased()
+        guard let first = body.split(whereSeparator: { $0.isWhitespace }).first, first.count == 64,
+              first.allSatisfy({ $0.isHexDigit }) else { return nil }
+        return first.lowercased()
+    }
+
+    @objc func check(_ call: CAPPluginCall) {
+        queue.async {
+            do { call.resolve(["status": try self.checkLatest()]) }
+            catch { call.reject("检查热更新失败", "UPDATE_FAILED") }
+        }
     }
 
     @objc func getInfo(_ call: CAPPluginCall) {
-        call.resolve([
-            "shellVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
-            "bundleVersion": WebBundleStore.activeVersion as Any? ?? NSNull(),
-            "apply": AppShellConfig.hotUpdateApply,
-            "webVersion": WebBundleStore.currentVersion,
-        ])
+        let state = WebBundleStore.snapshot()
+        call.resolve(["shellVersion": WebBundleStore.shellVersion, "bakedVersion": state.baked,
+            "bundleVersion": state.active as Any? ?? NSNull(), "apply": AppShellConfig.hotUpdateApply,
+            "webVersion": state.current])
+    }
+
+    @objc func pending(_ call: CAPPluginCall) {
+        let version = WebBundleStore.snapshot().pending
+        call.resolve(["pending": version.map { ["version": $0] } as Any? ?? NSNull()])
+    }
+
+    @objc func history(_ call: CAPPluginCall) {
+        let state = WebBundleStore.snapshot()
+        call.resolve(["active": state.current, "baked": state.baked, "confirmed": state.confirmed,
+            "history": state.history, "blocked": state.blocked, "pending": state.pending as Any? ?? NSNull()])
     }
 
     @objc func notifyReady(_ call: CAPPluginCall) {
-        WebBundleStore.confirmReady()
+        WebBundleStore.change { $0.confirm() }
         call.resolve()
     }
 
     @objc func install(_ call: CAPPluginCall) {
         guard let raw = call.getString("url"), let url = URL(string: raw), url.scheme == "https",
-              let version = call.getString("version"), WebBundleStore.isVersion(version),
-              let sha256 = call.getString("sha256").flatMap(Self.parseSha256)
-        else {
-            call.reject("install 需要 https 的 url、三段数字的 version 与 sha256")
-            return
-        }
-        self.queue.async {
+              let version = call.getString("version"), let sha256 = call.getString("sha256").flatMap(Self.parseSha256)
+        else { return call.reject("需要 https 的 url、三段版本号和 sha256", "INVALID_ARGUMENT") }
+        queue.async {
+            let state = WebBundleStore.snapshot()
+            guard state.accepts(version) else { return call.reject("不可安装的版本", "UPDATE_REJECTED") }
             do {
-                let directory = try self.install(url: url, version: version, sha256: sha256)
-                WebBundleStore.prune(keeping: version)
-                call.resolve(["path": directory.path])
-            } catch {
-                call.reject("热更新包安装失败: \(error)")
-            }
+                let dir = try self.install(url: url, version: version, sha256: sha256)
+                guard WebBundleStore.stage(version, baseline: state.current) else {
+                    return call.reject("当前版本已改变", "UPDATE_REJECTED")
+                }
+                call.resolve(["path": dir.path])
+            } catch { call.reject("热更新包安装失败: \(error)", "UPDATE_FAILED") }
         }
     }
 
     @objc func activate(_ call: CAPPluginCall) {
-        guard let version = call.getString("version"), WebBundleStore.isVersion(version) else {
-            call.reject("activate 需要 version")
-            return
+        let pending = WebBundleStore.snapshot().pending
+        guard let version = call.getString("version") ?? pending, version == pending, WebBundleStore.valid(version) else {
+            return call.reject("没有可用的待启用版本", "UPDATE_REJECTED")
         }
-        // 只认自己解出来的那个目录；页面传来的 path 仅用于核对，不当成任意路径去加载
-        let directory = WebBundleStore.directory(version)
-        if let path = call.getString("path"), URL(fileURLWithPath: path).standardizedFileURL.path != directory.standardizedFileURL.path {
-            call.reject("path 与 version 不对应", "WEB_BUNDLE_CONTRACT_MISMATCH")
-            return
+        let dir = WebBundleStore.directory(version)
+        if let path = call.getString("path"), URL(fileURLWithPath: path).standardizedFileURL.path != dir.standardizedFileURL.path {
+            return call.reject("path 与 version 不对应", "WEB_BUNDLE_CONTRACT_MISMATCH")
         }
-        do { try WebBundleStore.validate(directory) } catch {
-            call.reject("\(error)", "WEB_BUNDLE_CONTRACT_MISMATCH")
-            return
-        }
-        WebBundleStore.setActive(version, attempts: 0)
+        switchPage(call) { $0.activate(version, attempts: 0) }
+    }
+
+    @objc func rollback(_ call: CAPPluginCall) {
+        let target = call.getString("version")
+        switchPage(call) { $0.rollback(target, valid: WebBundleStore.valid) }
+    }
+
+    private func switchPage(_ call: CAPPluginCall, _ change: @escaping (inout BundleState) -> Bool) {
         DispatchQueue.main.async {
-            // 换服务目录并原地重载到新包
-            (self.bridge?.viewController as? CAPBridgeViewController)?.setServerBasePath(path: directory.path)
-            call.resolve()
+            guard let host = self.bridge?.viewController as? CAPBridgeViewController, WebBundleStore.change(change)
+            else { return call.reject("更新目标不可用", "UPDATE_REJECTED") }
+            let state = WebBundleStore.snapshot()
+            let root = state.active.map(WebBundleStore.directory) ?? WebBundleStore.bakedRoot
+            call.resolve(["version": state.current])
+            host.setServerBasePath(path: root.path)
         }
     }
 
-    // ── 下载与解压 ──────────────────────────────────────────────
-
-    /// 已经解过同版本且契约相符就直接复用；否则下载、校验 sha256、解压到临时目录、校验契约后改名就位。
     private func install(url: URL, version: String, sha256: String) throws -> URL {
         let final = WebBundleStore.directory(version)
-        if (try? WebBundleStore.validate(final)) != nil { return final }
+        if (try? WebBundleStore.validate(final, version: version)) != nil { return final }
         let files = FileManager.default
         let archive = files.temporaryDirectory.appendingPathComponent("appshell-webbundle-\(version).zip")
         let staging = WebBundleStore.root.appendingPathComponent("\(version).tmp", isDirectory: true)
@@ -121,7 +139,7 @@ final class WebBundleUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         try? files.removeItem(at: staging)
         try files.createDirectory(at: staging, withIntermediateDirectories: true)
         try ShellZip.extract(archive, to: staging)
-        try WebBundleStore.validate(staging)
+        try WebBundleStore.validate(staging, version: version)
         try? files.removeItem(at: final)
         try files.moveItem(at: staging, to: final)
         // 热更包随时可以重新下载，不占用户的 iCloud 备份

@@ -4,12 +4,14 @@
 
 const path = require('node:path')
 const fs = require('node:fs')
-const { app, BrowserWindow, Menu, dialog, ipcMain, session, shell } = require('electron')
+const { app, BrowserWindow, Menu, dialog, clipboard, ipcMain, session, shell } = require('electron')
 const { startLocalSite, NONCE_COOKIE } = require('./lib/site')
+const { createDiagnostics } = require('./lib/diagnostics')
+const { registerRuntime } = require('./lib/runtime')
 const { createRecorder } = require('./lib/recorder')
 const { createUploader } = require('./lib/upload')
 const { registerPermissions } = require('./lib/permissions')
-const { startWebBundleUpdater } = require('./lib/webbundle')
+const { startWebBundleUpdater, registerBundleHandlers } = require('./lib/webbundle')
 const { createWindowManager } = require('./lib/windows')
 const { createSystemShell } = require('./lib/system')
 const { createScreenCapture } = require('./lib/screen')
@@ -52,6 +54,7 @@ const extensionBase = {
   extensionDir: path.join(__dirname, 'extension'),
 }
 
+let diagnostics = null
 let mainWindow = null
 let siteOrigin = null
 /** 能力组 windows：辅助窗口管理器（没开这个能力组时为 null）。 */
@@ -214,7 +217,14 @@ function createWindow() {
     if (mainWindow === created) mainWindow = null
   })
   extensionHooks?.mainWindowCreated?.(mainWindow)
-  void mainWindow.loadURL(siteOrigin)
+  const loadHome = () => {
+    void created.loadURL(siteOrigin).catch(error => {
+      // 开启诊断时由 did-fail-load 统一处理，导航被替换时无需报错。
+      if (!diagnostics && error.code !== 'ERR_ABORTED') console.error('[appshell] navigation failed', error.code)
+    })
+  }
+  diagnostics?.attach(created, { dialog, clipboard, retry: loadHome })
+  loadHome()
 }
 
 // ─── 装配 ────────────────────────────────────────────────────
@@ -236,7 +246,7 @@ async function main() {
     webBundles = await startWebBundleUpdater({
       bakedRoot: WEB_ROOT, userDataDir: userData, appId: shellConfig.appId, environment: shellConfig.environment,
       apiTarget: shellConfig.apiTarget, apiPath: shellConfig.apiPath, latestPath: shellConfig.hotUpdate.latestPath,
-      apply: shellConfig.hotUpdate.apply,
+      apply: shellConfig.hotUpdate.apply, shellVersion: shellConfig.appVersion, bridgeVersion: shellConfig.runtime.bridgeVersion,
     })
   }
   const site = await startLocalSite({
@@ -257,6 +267,8 @@ async function main() {
   // 不设过期时间 = 会话 cookie，不落盘；httpOnly，页面脚本读不到。
   await session.defaultSession.cookies.set({ url: site.origin, name: NONCE_COOKIE, value: site.nonce, httpOnly: true, sameSite: 'strict' })
   registerMediaPermissions()
+  registerRuntime({ guard, config: shellConfig, userData })
+  diagnostics = createDiagnostics({ guard, config: shellConfig, userData })
 
   guard.handle('appshell:app:info', async () => ({
     appName: shellConfig.appName, appId: shellConfig.appId, version: app.getVersion(), environment: shellConfig.environment,
@@ -264,22 +276,7 @@ async function main() {
   }))
   guard.handle('appshell:app:takeUrls', async () => pendingUrls.splice(0))
   registerPermissions({ guard, declared: shellConfig.permissions })
-  if (webBundles) {
-    // 与 Android 的 WebBundleUpdater 同名；下载由主进程在后台完成，页面只查询、启用、确认。
-    guard.handle('appshell:webbundle:info', async () => ({
-      shellVersion: app.getVersion(), bundleVersion: webBundles.activeVersion(), bakedVersion: webBundles.bakedVersion(),
-      apply: shellConfig.hotUpdate.apply,
-    }))
-    guard.handle('appshell:webbundle:pending', async () => ({ pending: webBundles.pending() }))
-    guard.handle('appshell:webbundle:activate', async () => {
-      const ok = await webBundles.apply()
-      if (ok && mainWindow && !mainWindow.isDestroyed()) setImmediate(() => mainWindow.webContents.reload())
-      return { ok }
-    })
-    guard.handle('appshell:webbundle:notifyReady', async () => {
-      await webBundles.confirmReady()
-    })
-  }
+  if (webBundles) registerBundleHandlers({ guard, config: shellConfig, bundles: webBundles, mainWindow: () => mainWindow })
 
   let recorder = null
   if (shellConfig.capabilities.includes('recording')) {

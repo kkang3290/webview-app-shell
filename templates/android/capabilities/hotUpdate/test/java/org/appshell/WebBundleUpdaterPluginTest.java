@@ -64,24 +64,26 @@ public class WebBundleUpdaterPluginTest {
         try {
             write(bundle.resolve("index.html"), "<html></html>");
             write(bundle.resolve(WebBundleContract.MANIFEST_FILE), publishedManifest("com.example.app", "test", false));
-            WebBundleContract.validatePublishedBundle(bundle.toFile(), "com.example.app", "test");
+            WebBundleContract.validate(bundle.toFile(), "com.example.app", "test", "1.0.1", "1.0.0");
 
+            assertThrows(IOException.class, () ->
+                WebBundleContract.validate(bundle.toFile(), "com.example.app", "test", "1.0.2", "1.0.0"));
             write(bundle.resolve(WebBundleContract.MANIFEST_FILE), publishedManifest("com.example.app", "test", true));
             assertThrows(IOException.class, () ->
-                WebBundleContract.validatePublishedBundle(bundle.toFile(), "com.example.app", "test"));
+                WebBundleContract.validate(bundle.toFile(), "com.example.app", "test", "1.0.1", "1.0.0"));
 
             write(bundle.resolve(WebBundleContract.MANIFEST_FILE), publishedManifest("com.example.app", "prod", false));
             assertThrows(IOException.class, () ->
-                WebBundleContract.validatePublishedBundle(bundle.toFile(), "com.example.app", "test"));
+                WebBundleContract.validate(bundle.toFile(), "com.example.app", "test", "1.0.1", "1.0.0"));
 
             write(bundle.resolve(WebBundleContract.MANIFEST_FILE), publishedManifest("com.example.other", "test", false));
             assertThrows(IOException.class, () ->
-                WebBundleContract.validatePublishedBundle(bundle.toFile(), "com.example.app", "test"));
+                WebBundleContract.validate(bundle.toFile(), "com.example.app", "test", "1.0.1", "1.0.0"));
 
             Files.delete(bundle.resolve("index.html"));
             write(bundle.resolve(WebBundleContract.MANIFEST_FILE), publishedManifest("com.example.app", "test", false));
             assertThrows(IOException.class, () ->
-                WebBundleContract.validatePublishedBundle(bundle.toFile(), "com.example.app", "test"));
+                WebBundleContract.validate(bundle.toFile(), "com.example.app", "test", "1.0.1", "1.0.0"));
         } finally {
             try (var paths = Files.walk(bundle)) {
                 for (Path path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) Files.delete(path);
@@ -90,7 +92,7 @@ public class WebBundleUpdaterPluginTest {
     }
 
     private static String publishedManifest(String appId, String environment, boolean dirty) {
-        return "{\"schemaVersion\":1,\"appId\":\"" + appId + "\",\"environment\":\"" + environment + "\"," +
+        return "{\"webVersion\":\"1.0.1\",\"platform\":\"android\",\"schemaVersion\":1,\"appId\":\"" + appId + "\",\"environment\":\"" + environment + "\"," +
             "\"sourceCommit\":\"" + "a".repeat(40) + "\",\"sourceDirty\":" + dirty + "}";
     }
 

@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "bridgeVersion": 1,
+  "name": "ShellLocation",
+  "version": "1.0.0",
+  "permissions": [
+    "location"
+  ],
+  "methods": [
+    "getCurrentPosition"
+  ],
+  "platforms": {
+    "android": {
+      "className": "org.appshell.kit.location.ShellLocationPlugin"
+    },
+    "ios": {
+      "className": "ShellLocationPlugin"
+    }
+  }
+}

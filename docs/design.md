@@ -15,6 +15,7 @@
 | 目录/模块 | 职责 |
 | --- | --- |
 | `bin/appshell.mjs` / `src/cli.mjs` | CLI 入口、参数解析与平台分派 |
+| `src/plugins.mjs` | 插件清单、协议检查、跨平台能力计划及宿主信息 |
 | `src/config.mjs` | 本地配置读取与严格校验 |
 | `src/source.mjs` / `src/apollo.mjs` | 可选 Apollo 远程配置与锁文件 |
 | `src/context.mjs` / `src/credentials.mjs` | 操作级工具链、签名/上传材料与清理 |
@@ -23,6 +24,8 @@
 | `src/publish.mjs` / `src/artifact.mjs` | 发布计划与可选制品 API 客户端 |
 | `templates/` | 原生容器、插件和生成工程模板 |
 | `web/` | 不依赖 Capacitor npm 包的 Web SDK 与 TypeScript 类型 |
+
+[运行时与独立插件](runtime.md) 说明了 Web SDK、平台实现和扩展之间的约定。
 
 ## WebView 构建流程
 

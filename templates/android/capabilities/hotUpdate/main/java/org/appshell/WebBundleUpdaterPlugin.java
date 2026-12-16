@@ -1,9 +1,6 @@
 package org.appshell;
 
-import android.app.Activity;
 import android.content.Context;
-import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
 import android.webkit.WebSettings;
 
 import com.getcapacitor.JSObject;
@@ -11,7 +8,7 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
-import com.getcapacitor.plugin.WebView;
+import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.File;
@@ -32,130 +29,138 @@ import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
-/**
- * 前端产物（dist-shell）的热更新：下载 zip → sha256 校验 → 解压 → 切换 WebView 服务目录。
- *
- * 路径持久化直接写 Capacitor 自己的偏好（CapWebViewSettings/serverBasePath）：
- * bridge 启动时会读它并校验目录存在。Capacitor 的 isNewBinary 只识别版本变化，
- * 所以 MainActivity 在 bridge 创建前按 APK 安装时间和内嵌 Bundle SHA 清理旧热更。
- *
- * 坏包防护是两阶段确认：activate 后 confirmed=false，JS 启动成功要调 notifyReady；
- * 连续两次冷启动都没等到确认，就认定包是坏的，回退内置产物。没有这道闸，
- * 一个白屏的热更新包会把没有商店可回滚的用户永远关在门外。
- *
- * web 侧按 window.Capacitor?.Plugins?.WebBundleUpdater 探测，浏览器目标里自然不存在。
- */
+/** 网络和解包在单独队列执行。启动选择、主动回滚及确认都通过同一份状态处理。 */
 @CapacitorPlugin(name = "WebBundleUpdater")
 public class WebBundleUpdaterPlugin extends Plugin {
-    private static final String KEY_CONFIRMED = "confirmed";
-    private static final String KEY_ATTEMPTS = "attempts";
-    private static final String KEY_VERSION = "version";
-    private static final String KEY_PENDING_PATH = "pendingPath";
-    private static final String KEY_PENDING_VERSION = "pendingVersion";
-    private static final String KEY_BAD = "badVersions";
-    private static final int MAX_BOOT_ATTEMPTS = 2;
     private static final Pattern CHROMIUM_VERSION = Pattern.compile("\\bChrome/(\\d+)\\.");
+    private static final ExecutorService DOWNLOADS = Executors.newSingleThreadExecutor();
+    private static volatile WebBundleStore store;
 
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
-
-    @Override
-    public void load() {
-        // 回退与切换都在 bridge 创建前做完（prepareBeforeBridge），这里只做后台检查。
-        // 不能在 load() 里切目录：那时 bridge 还在装配，原地重载会让页面拿到不完整的插件表。
-        if (!AutoUpdate.NEXT_LAUNCH.equals(AppShellConfig.HOT_UPDATE_APPLY)) return;
-        if (!supportsWebView(WebSettings.getDefaultUserAgent(getContext()))) return;
-        executor.execute(this::checkInBackground);
-    }
-
-    /**
-     * MainActivity 在 bridge 创建前调用（AppShellPlugins.beforeBridge），只读写偏好，不碰 bridge：
-     * 1. 坏包防护：上次切了包但连续冷启动没等到 notifyReady → 回退内置产物，并把该版本记为坏包。
-     * 2. 自动热更新（next-launch）：上次后台下载好的更新的包，这次冷启动直接作为服务目录（仍走两阶段确认）。
-     */
     static void prepareBeforeBridge(Context context) {
-        SharedPreferences cap = context.getSharedPreferences(WebView.WEBVIEW_PREFS_NAME, Activity.MODE_PRIVATE);
-        SharedPreferences own = context.getSharedPreferences(EmbeddedWebBundleState.OWN_PREFS, Activity.MODE_PRIVATE);
-        String path = cap.getString(WebView.CAP_SERVER_PATH, null);
-        if (path != null && !path.isEmpty() && !own.getBoolean(KEY_CONFIRMED, false)) {
-            int attempts = own.getInt(KEY_ATTEMPTS, 0) + 1;
-            if (attempts >= MAX_BOOT_ATTEMPTS) {
-                String badVersion = own.getString(KEY_VERSION, null);
-                String bad = AutoUpdate.addBad(own.getString(KEY_BAD, ""), badVersion);
-                cap.edit().remove(WebView.CAP_SERVER_PATH).commit();
-                own.edit().clear().putString(KEY_BAD, bad).commit();
-            } else {
-                own.edit().putInt(KEY_ATTEMPTS, attempts).commit();
-            }
-        }
-        if (!AutoUpdate.NEXT_LAUNCH.equals(AppShellConfig.HOT_UPDATE_APPLY)) return;
-        String pendingPath = own.getString(KEY_PENDING_PATH, null);
-        String pendingVersion = own.getString(KEY_PENDING_VERSION, null);
-        if (pendingPath == null || pendingVersion == null) return;
-        String current = currentVersion(context);
-        File dir = new File(pendingPath);
-        if (!AutoUpdate.isNewer(pendingVersion, current) || AutoUpdate.isBad(own.getString(KEY_BAD, ""), pendingVersion)) {
-            own.edit().remove(KEY_PENDING_PATH).remove(KEY_PENDING_VERSION).commit();
-            return;
-        }
-        try {
-            WebBundleContract.validatePublishedBundle(dir);
-        } catch (IOException error) {
-            own.edit().remove(KEY_PENDING_PATH).remove(KEY_PENDING_VERSION).commit();
-            EmbeddedWebBundleState.deleteRecursively(dir);
-            return;
-        }
-        cap.edit().putString(WebView.CAP_SERVER_PATH, dir.getAbsolutePath()).commit();
-        // 这次冷启动算第 1 次尝试：再一次冷启动还没确认就回退
-        own.edit().putBoolean(KEY_CONFIRMED, false).putInt(KEY_ATTEMPTS, 1).putString(KEY_VERSION, pendingVersion)
-            .remove(KEY_PENDING_PATH).remove(KEY_PENDING_VERSION).commit();
+        store = new WebBundleStore(context);
     }
 
-    /** 查最新版 → 比当前新、不是坏包、没下过 → 下载校验解压，记为待启用。失败安静放弃，下次启动再试。 */
-    private void checkInBackground() {
+    @Override public void load() {
+        if (AutoUpdate.NEXT_LAUNCH.equals(AppShellConfig.HOT_UPDATE_APPLY)
+            && supportsWebView(WebSettings.getDefaultUserAgent(getContext()))) {
+            DOWNLOADS.execute(() -> {
+                try { checkLatest(); } catch (Exception ignored) { /* 下次启动重试 */ }
+            });
+        }
+    }
+
+    private String checkLatest() throws Exception {
+        String baseline = store.current();
+        if (!AutoUpdate.isVersion(baseline)) return "no-baseline";
+        AutoUpdate.Latest latest = AutoUpdate.parseLatest(httpGet(AppShellConfig.HOT_UPDATE_LATEST_URL));
+        if (latest == null || !AutoUpdate.isNewer(latest.version, baseline)) return "up-to-date";
+        if (store.blocked(latest.version)) return "known-bad";
+        String reason = AutoUpdate.policy(latest.data, AppShellConfig.SHELL_VERSION, store.bucket);
+        if (reason != null) {
+            store.withdraw(latest.version);
+            return reason;
+        }
+        if (latest.version.equals(store.pending()) && store.valid(latest.version)) return "already-installed";
+        String url = AutoUpdate.resolveUrl(latest.url, AppShellConfig.HOT_UPDATE_LATEST_URL);
+        if (url == null) return "bad-url";
+        String sha256 = AutoUpdate.parseSha256(httpGet(url + ".sha256"));
+        if (sha256 == null) return "no-checksum";
         try {
-            AutoUpdate.Latest latest = AutoUpdate.parseLatest(httpGet(AppShellConfig.HOT_UPDATE_LATEST_URL));
-            if (latest == null) return;
-            SharedPreferences own = ownPrefs();
-            if (!AutoUpdate.isNewer(latest.version, currentVersion())) return;
-            if (AutoUpdate.isBad(own.getString(KEY_BAD, ""), latest.version)) return;
-            if (latest.version.equals(own.getString(KEY_PENDING_VERSION, null))) return;
-            String url = AutoUpdate.resolveUrl(latest.url, AppShellConfig.HOT_UPDATE_LATEST_URL);
-            if (url == null) return;
-            String sha256 = AutoUpdate.parseSha256(httpGet(url + ".sha256"));
-            if (sha256 == null) return;
-            File zip = new File(getContext().getCacheDir(), "webbundle-" + latest.version + ".zip");
+            stage(url, latest.version, sha256, baseline);
+            return "installed";
+        } catch (ChecksumMismatch error) { return "checksum-mismatch"; }
+        catch (IOException error) { return "rejected"; }
+    }
+
+    @PluginMethod public void check(PluginCall call) {
+        if (!requireSupportedWebView(call)) return;
+        DOWNLOADS.execute(() -> {
+            try { call.resolve(new JSObject().put("status", checkLatest())); }
+            catch (Exception e) { call.reject("检查热更新失败", "UPDATE_FAILED", e); }
+        });
+    }
+
+    @PluginMethod public void getInfo(PluginCall call) {
+        call.resolve(new JSObject().put("shellVersion", AppShellConfig.SHELL_VERSION)
+            .put("bundleVersion", store.active()).put("apply", AppShellConfig.HOT_UPDATE_APPLY)
+            .put("bakedVersion", EmbeddedWebBundleState.embeddedWebVersion(getContext())).put("webVersion", store.current()));
+    }
+
+    @PluginMethod public void pending(PluginCall call) {
+        String version = store.pending();
+        call.resolve(new JSObject().put("pending", version == null ? JSONObject.NULL : new JSObject().put("version", version)));
+    }
+
+    @PluginMethod public void history(PluginCall call) { call.resolve(store.history()); }
+
+    @PluginMethod public void notifyReady(PluginCall call) {
+        if (!requireSupportedWebView(call)) return;
+        store.confirm();
+        call.resolve();
+    }
+
+    private static final class ChecksumMismatch extends IOException {}
+
+    private File stage(String url, String version, String sha, String baseline) throws Exception {
+        if (!store.accepts(version)) throw new IOException("不可安装的版本");
+        if (!store.valid(version)) {
+            File zip = new File(getContext().getCacheDir(), "webbundle-" + version + ".zip");
             try {
-                download(url, zip, sha256);
-                File dir = extract(zip, latest.version);
-                own.edit().putString(KEY_PENDING_PATH, dir.getAbsolutePath())
-                    .putString(KEY_PENDING_VERSION, latest.version).apply();
-                pruneOldBundles(dir.getName());
+                download(url, zip, sha);
+                extract(zip, version);
             } finally {
-                //noinspection ResultOfMethodCallIgnored
                 zip.delete();
+                EmbeddedWebBundleState.deleteRecursively(store.directory(version + ".tmp"));
             }
-        } catch (Exception ignored) {
-            // 网络不好、发布中途等都安静放弃；坏包防护不依赖这里
         }
+        if (!store.stage(version, baseline)) throw new IOException("更新目标不可用");
+        return store.directory(version);
     }
 
-    /**
-     * 当前在跑的 web 版本：正在用热更包就是热更包的版本，否则是 APK 内置产物的 webVersion。
-     * Capacitor 不用热更包时会把 serverBasePath 存成空串，空串和没有同样对待。
-     */
-    static String currentVersion(Context context) {
-        String path = context.getSharedPreferences(WebView.WEBVIEW_PREFS_NAME, Activity.MODE_PRIVATE)
-            .getString(WebView.CAP_SERVER_PATH, null);
-        if (path != null && !path.isEmpty()) {
-            String active = context.getSharedPreferences(EmbeddedWebBundleState.OWN_PREFS, Activity.MODE_PRIVATE)
-                .getString(KEY_VERSION, null);
-            if (active != null) return active;
+    @PluginMethod public void install(PluginCall call) {
+        if (!requireSupportedWebView(call)) return;
+        String url = call.getString("url");
+        String version = call.getString("version");
+        String sha = AutoUpdate.parseSha256(call.getString("sha256"));
+        if (url == null || !url.startsWith("https://") || !AutoUpdate.isVersion(version) || sha == null) {
+            call.reject("需要 https 的 url、三段版本号和 sha256", "INVALID_ARGUMENT");
+            return;
         }
-        return EmbeddedWebBundleState.embeddedWebVersion(context);
+        DOWNLOADS.execute(() -> {
+            try {
+                File dir = stage(url, version, sha, store.current());
+                call.resolve(new JSObject().put("path", dir.getAbsolutePath()));
+            } catch (Exception error) { call.reject("热更新包安装失败", "UPDATE_FAILED", error); }
+        });
     }
 
-    private String currentVersion() {
-        return currentVersion(getContext());
+    @PluginMethod public void activate(PluginCall call) {
+        if (!requireSupportedWebView(call)) return;
+        String version = call.getString("version", store.pending());
+        String path = call.getString("path");
+        if (!AutoUpdate.isVersion(version) || (path != null && !store.directory(version).getAbsolutePath().equals(path))
+            || !store.activate(version)) {
+            call.reject("没有可用的待启用版本", "UPDATE_REJECTED");
+            return;
+        }
+        switchPage(call);
+    }
+
+    @PluginMethod public void rollback(PluginCall call) {
+        if (!store.rollback(call.getString("version"))) {
+            call.reject("回滚目标不可用", "UPDATE_REJECTED");
+            return;
+        }
+        switchPage(call);
+    }
+
+    private void switchPage(PluginCall call) {
+        String active = store.active();
+        call.resolve(new JSObject().put("version", store.current()));
+        getActivity().runOnUiThread(() -> {
+            if (active == null) getBridge().setServerAssetPath("public");
+            else getBridge().setServerBasePath(store.directory(active).getAbsolutePath());
+        });
     }
 
     private static String httpGet(String url) throws IOException {
@@ -172,102 +177,6 @@ public class WebBundleUpdaterPlugin extends Plugin {
         } finally {
             connection.disconnect();
         }
-    }
-
-    @PluginMethod
-    public void getInfo(PluginCall call) {
-        JSObject result = new JSObject();
-        try {
-            result.put("shellVersion", getContext().getPackageManager()
-                .getPackageInfo(getContext().getPackageName(), 0).versionName);
-        } catch (PackageManager.NameNotFoundException e) {
-            result.put("shellVersion", "");
-        }
-        result.put("bundleVersion", ownPrefs().getString(KEY_VERSION, null));
-        // 页面据此决定要不要自己提示：next-launch 时外壳下次冷启动自动切换，页面不用管
-        result.put("apply", AppShellConfig.HOT_UPDATE_APPLY);
-        result.put("webVersion", currentVersion());
-        call.resolve(result);
-    }
-
-    @PluginMethod
-    public void notifyReady(PluginCall call) {
-        if (!requireSupportedWebView(call)) return;
-        // 只有真在跑热更新包时才有确认可言；跑内置产物时调它是 no-op
-        String activePath = capPrefs().getString(WebView.CAP_SERVER_PATH, null);
-        if (activePath != null && !activePath.isEmpty()) {
-            ownPrefs().edit().putBoolean(KEY_CONFIRMED, true).putInt(KEY_ATTEMPTS, 0).apply();
-        }
-        call.resolve();
-    }
-
-    @PluginMethod
-    public void install(PluginCall call) {
-        if (!requireSupportedWebView(call)) return;
-        String url = call.getString("url");
-        String version = call.getString("version");
-        String sha256 = call.getString("sha256");
-        if (url == null || version == null || sha256 == null
-            || !version.matches("\\d+\\.\\d+\\.\\d+")) {
-            call.reject("install 需要 url/version/sha256，version 必须是三段数字");
-            return;
-        }
-        executor.execute(() -> {
-            // 已经解压过同版本（上次下载后用户点了"稍后"）就直接复用，不再下载
-            File existing = new File(new File(getContext().getFilesDir(), EmbeddedWebBundleState.BUNDLES_DIR), version);
-            if (new File(existing, "index.html").isFile()) {
-                try {
-                    WebBundleContract.validatePublishedBundle(existing);
-                    JSObject result = new JSObject();
-                    result.put("path", existing.getAbsolutePath());
-                    call.resolve(result);
-                    return;
-                } catch (IOException ignored) {
-                    EmbeddedWebBundleState.deleteRecursively(existing);
-                }
-            }
-            File zip = new File(getContext().getCacheDir(), "webbundle-" + version + ".zip");
-            try {
-                download(url, zip, sha256);
-                File bundleDir = extract(zip, version);
-                pruneOldBundles(bundleDir.getName());
-                JSObject result = new JSObject();
-                result.put("path", bundleDir.getAbsolutePath());
-                call.resolve(result);
-            } catch (Exception e) {
-                call.reject("热更新包安装失败: " + e.getMessage(), e);
-            } finally {
-                //noinspection ResultOfMethodCallIgnored
-                zip.delete();
-            }
-        });
-    }
-
-    @PluginMethod
-    public void activate(PluginCall call) {
-        if (!requireSupportedWebView(call)) return;
-        String path = call.getString("path");
-        String version = call.getString("version");
-        if (path == null || version == null) {
-            call.reject("activate 需要 path/version");
-            return;
-        }
-        File dir = new File(path);
-        try {
-            WebBundleContract.validatePublishedBundle(dir);
-        } catch (IOException error) {
-            call.reject(error.getMessage(), "WEB_BUNDLE_CONTRACT_MISMATCH", error);
-            return;
-        }
-        capPrefs().edit().putString(WebView.CAP_SERVER_PATH, dir.getAbsolutePath()).apply();
-        ownPrefs().edit()
-            .putBoolean(KEY_CONFIRMED, false)
-            .putInt(KEY_ATTEMPTS, 0)
-            .putString(KEY_VERSION, version)
-            .apply();
-        // setServerBasePath 内部会 post 一次 loadUrl，等价于原地重载到新包
-        getActivity().runOnUiThread(() -> getBridge().setServerBasePath(dir.getAbsolutePath()));
-        call.resolve();
     }
 
     // 华为等厂商的 WebView 包版本不等于 Chromium 版本；以实际渲染内核为准。
@@ -307,7 +216,7 @@ public class WebBundleUpdaterPlugin extends Plugin {
             }
             String actual = hex(digest.digest());
             if (!actual.equalsIgnoreCase(expectedSha256.trim())) {
-                throw new IOException("sha256 不匹配: 期望 " + expectedSha256 + " 实际 " + actual);
+                throw new ChecksumMismatch();
             }
         } finally {
             connection.disconnect();
@@ -347,7 +256,7 @@ public class WebBundleUpdaterPlugin extends Plugin {
             EmbeddedWebBundleState.deleteRecursively(tmpDir);
             throw new IOException("包里没有 index.html，不是前端产物");
         }
-        WebBundleContract.validatePublishedBundle(tmpDir);
+        WebBundleContract.validatePublishedBundle(tmpDir, version);
         EmbeddedWebBundleState.deleteRecursively(finalDir);
         if (!tmpDir.renameTo(finalDir)) {
             EmbeddedWebBundleState.deleteRecursively(tmpDir);
@@ -357,27 +266,6 @@ public class WebBundleUpdaterPlugin extends Plugin {
     }
 
     /** 只保留正在用的和刚装好的包，其余删掉，别让旧版本把用户的存储吃光。 */
-    private void pruneOldBundles(String keepName) {
-        String activePath = capPrefs().getString(WebView.CAP_SERVER_PATH, null);
-        File root = new File(getContext().getFilesDir(), EmbeddedWebBundleState.BUNDLES_DIR);
-        File[] children = root.listFiles();
-        if (children == null) return;
-        for (File child : children) {
-            boolean isActive = activePath != null && child.getAbsolutePath().equals(activePath);
-            if (!isActive && !child.getName().equals(keepName)) {
-                EmbeddedWebBundleState.deleteRecursively(child);
-            }
-        }
-    }
-
-    private SharedPreferences capPrefs() {
-        return getContext().getSharedPreferences(WebView.WEBVIEW_PREFS_NAME, Activity.MODE_PRIVATE);
-    }
-
-    private SharedPreferences ownPrefs() {
-        return getContext().getSharedPreferences(EmbeddedWebBundleState.OWN_PREFS, Activity.MODE_PRIVATE);
-    }
-
     private static void copy(InputStream in, OutputStream out) throws IOException {
         byte[] buffer = new byte[64 * 1024];
         int read;

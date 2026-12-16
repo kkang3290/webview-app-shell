@@ -16,7 +16,9 @@ import androidx.core.splashscreen.SplashScreen;
 
 import com.getcapacitor.BridgeActivity;
 
+import java.io.UnsupportedEncodingException;
 import java.net.URI;
+import java.net.URLDecoder;
 import java.util.Arrays;
 
 public class MainActivity extends BridgeActivity {
@@ -36,6 +38,10 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(AppControlPlugin.class);
         registerPlugin(StatusBarThemePlugin.class);
         registerPlugin(PermissionsPlugin.class);
+        if (AppShellConfig.STARTUP_TIMEOUT_MS > 0) {
+            ShellDiagnosticsPlugin diagnostics = new ShellDiagnosticsPlugin();
+            bridgeBuilder.addPluginInstance(diagnostics).addWebViewListener(diagnostics.listener);
+        }
         super.onCreate(savedInstanceState);
         // 应用页面不做 WebView 整页缩放；图片预览仍由页面自己的手势处理。
         getBridge().getWebView().getSettings().setSupportZoom(false);
@@ -166,20 +172,23 @@ public class MainActivity extends BridgeActivity {
             if (local.getScheme() == null || local.getAuthority() == null
                 || !local.getScheme().equals(current.getScheme())
                 || !local.getAuthority().equals(current.getAuthority())) return false;
-            String path = current.getPath();
-            String[] query = current.getQuery() == null ? new String[0] : current.getQuery().split("&");
+            String path = current.getRawPath();
+            String[] query = current.getRawQuery() == null ? new String[0] : current.getRawQuery().split("&");
             for (AppShellConfig.RootPage page : rootPages) {
                 if (!page.path.equals(path)) continue;
-                for (String child : page.childQuery) {
-                    boolean keyOnly = child.indexOf('=') < 0;
-                    for (String part : query) {
-                        if (keyOnly ? part.startsWith(child + "=") : part.equals(child)) return false;
+                // 与 URLSearchParams 一致，先分出参数，再分别解码键和值。
+                for (String part : query) {
+                    int separator = part.indexOf('=');
+                    String key = URLDecoder.decode(separator < 0 ? part : part.substring(0, separator), "UTF-8");
+                    String value = separator < 0 ? "" : URLDecoder.decode(part.substring(separator + 1), "UTF-8");
+                    for (String child : page.childQuery) {
+                        if (child.indexOf('=') < 0 ? child.equals(key) : child.equals(key + "=" + value)) return false;
                     }
                 }
                 return true;
             }
             return false;
-        } catch (IllegalArgumentException ignored) {
+        } catch (IllegalArgumentException | UnsupportedEncodingException ignored) {
             return false;
         }
     }

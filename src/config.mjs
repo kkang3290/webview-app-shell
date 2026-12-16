@@ -1,16 +1,13 @@
-// appshell.config.json 的唯一读取入口。规则：每个字段必须显式写出，缺了就报错，
-// 不提供默认值、不读环境变量兜底——打包配置出错的代价是装错环境的安装包。
+// WebView 平台按需启用。已启用的平台严格校验配置，不从环境变量猜测缺失字段。
 import fs from 'node:fs'
 import path from 'node:path'
 import { validateMiniProgramPath, validateMiniProgramOrigin } from '../templates/miniprogram/miniprogram/lib/web-path-core.js'
 import { validateHarmony } from './harmony-config.mjs'
+import { validRules } from '../templates/desktop/lib/update-policy.js'
+import { BRIDGE_VERSION, CAPABILITIES, loadPlugins } from './plugins.mjs'
+import { httpsUrl, permissionNames, validSettings } from '../web/config-schema.js'
 
 export const CONFIG_FILE = 'appshell.config.json'
-export const CAPABILITIES = ['recording', 'hotUpdate', 'wechat', 'push', 'backgroundUpload',
-  // 通用能力 v2（docs/capabilities-v2.md）；windows 只有桌面，system 先实现桌面部分
-  'windows', 'system', 'screenCapture']
-// 业务声明会用到的系统权限；只有声明的才写进 Manifest / Info.plist、编入 iOS 对应代码。
-export const PERMISSIONS = ['microphone', 'camera', 'notifications', 'photos', 'location']
 // iOS 权限说明键（notifications 不需要说明文字）
 export const IOS_USAGE_KEYS = {
   microphone: 'NSMicrophoneUsageDescription',
@@ -35,9 +32,8 @@ export const GETUI_CHANNELS = {
   honor: ['appId'],
 }
 export const PUSH_PROVIDERS = ['jpush', 'getui']
-export const PLATFORMS = ['android', 'ios', 'desktop', 'miniprogram']
 export const NSH_PLATFORMS = ['android', 'ios', 'desktop', 'web']
-export const WEBVIEW_PLATFORMS = [...PLATFORMS, 'harmony']
+export const WEBVIEW_PLATFORMS = ['android', 'ios', 'desktop', 'miniprogram', 'harmony']
 // 快捷方式图标只允许 Android 系统自带 drawable，生成 Java 时直接引用 android.R.drawable.<name>。
 const SYSTEM_ICONS = new Set([
   'ic_btn_speak_now', 'sym_action_chat', 'ic_menu_add', 'ic_menu_search', 'ic_menu_camera',
@@ -55,11 +51,12 @@ function object(value, where) {
   return value
 }
 
-function only(value, where, keys) {
+function only(value, where, required, optional = []) {
+  const keys = [...required, ...optional]
   for (const key of Object.keys(value)) {
     if (!keys.includes(key)) fail(`${where}.${key}`, `未知字段（允许：${keys.join(', ')}）`)
   }
-  for (const key of keys) {
+  for (const key of required) {
     if (!(key in value)) fail(`${where}.${key}`, '缺失')
   }
 }
@@ -105,6 +102,17 @@ function httpsOrigin(value, where) {
   return value
 }
 
+function validateUpdate(hot, where, keys) {
+  only(hot, where, keys, ['compatibility', 'rollout'])
+  if ('rollout' in hot) integer(hot.rollout, where + '.rollout', 0, 100)
+  if ('compatibility' in hot) {
+    const rules = hot.compatibility
+    if (!validRules(rules) || ('bridgeVersion' in rules && rules.bridgeVersion !== BRIDGE_VERSION)) {
+      fail(where + '.compatibility', '检查 minShellVersion / maxShellVersion 三段式范围和当前 bridgeVersion')
+    }
+  }
+}
+
 export const ENGINES = ['webview', 'nsh']
 
 /**
@@ -120,24 +128,98 @@ export function parseConfig(raw, root, { mode = 'file' } = {}) {
   return config.engine === 'nsh' ? parseNshConfig(config, root) : parseWebviewConfig(config, root, mode)
 }
 
-function parseWebviewConfig(config, root, mode) {
+function validateApp(value) {
+  const app = object(value, 'app')
+  only(app, 'app', ['name', 'version'])
+  string(app.name, 'app.name', /^[^/\\"<>&]{1,30}$/, '1-30 个字符，不能含 / \\ " < > &')
+  string(app.version, 'app.version', VERSION, '必须是三段式版本号，例如 1.0.0')
+}
+
+function validateRelease(value) {
+  if (value === null) return
+  const release = object(value, 'release')
+  only(release, 'release', ['artifactService', 'artifactProject'])
+  string(release.artifactService, 'release.artifactService', /^https:\/\/[a-z0-9.-]+(:\d+)?$/, 'Artifact Service 地址，例如 https://artifacts.example.com')
+  string(release.artifactProject, 'release.artifactProject', SLUG, 'Artifact Service 项目 slug')
+}
+
+function declarations(values, where, allowed, label) {
+  if (!Array.isArray(values)) fail(where, '必须是数组')
+  const seen = new Set()
+  for (const value of values) {
+    if (!allowed.includes(value)) fail(where, `未知${label} ${value}（可选：${allowed.join(', ')}）`)
+    if (seen.has(value)) fail(where, `重复 ${value}`)
+    seen.add(value)
+  }
+  return seen
+}
+
+function validateCommand(command, where) {
+  if (!Array.isArray(command) || !command.length) fail(where, '必须是非空字符串数组（不经过 shell）')
+  command.forEach((part, i) => string(part, `${where}[${i}]`))
+}
+
+function validateBuildEnv(value, where) {
+  for (const [key, item] of Object.entries(object(value, where))) {
+    string(key, `${where} 键 ${key}`, ENV_VAR, '环境变量名只含大写字母、数字、_')
+    if (key.startsWith('APPSHELL_')) fail(`${where}.${key}`, 'APPSHELL_ 前缀保留给外壳注入')
+    string(item, `${where}.${key}`)
+  }
+}
+
+function* environmentEntries(config) {
+  const environments = object(config.environments, 'environments')
+  if (Object.keys(environments).length === 0) fail('environments', '至少一个环境')
+  for (const [name, env] of Object.entries(environments)) {
+    string(name, `environments 键 ${name}`, ENV_NAME, '小写字母开头，只含小写字母、数字、-')
+    object(env, `environments.${name}`)
+    string(env.artifactEnvironment, `environments.${name}.artifactEnvironment`, ENV_NAME)
+    yield [name, env]
+  }
+}
+
+function validateMobileUpdate(config, platform) {
+  const where = platform + '.hotUpdate'
+  const hot = config[platform].hotUpdate
+  if (!config.capabilities.includes('hotUpdate')) {
+    if (hot !== null) fail(where, '没有开 hotUpdate 能力组时写 null')
+    return
+  }
+  const keys = ['apply', 'latestUrl']
+  if (platform === 'ios') keys.push('bundleAppId')
+  validateUpdate(object(hot, where), where, keys)
+  if (!['next-launch', 'prompt'].includes(hot.apply)) fail(where + '.apply', 'next-launch 或 prompt')
+  if (platform === 'ios') string(hot.bundleAppId, where + '.bundleAppId', BUNDLE_ID, '接受的热更新包的 appId')
+  const urls = object(hot.latestUrl, where + '.latestUrl')
+  for (const name of Object.keys(config.environments)) {
+    string(urls[name], `${where}.latestUrl.${name}`, /^https:\/\/[^\s"\\]+$/, '该环境查询最新热更新包的 https 地址')
+  }
+  for (const name of Object.keys(urls)) {
+    if (!Object.hasOwn(config.environments, name)) fail(`${where}.latestUrl.${name}`, '不是已声明的环境')
+  }
+}
+
+function parseWebviewConfig(input, root, mode) {
+  const config = { android: null, ios: null, desktop: null, ...input }
+  if (!WEBVIEW_PLATFORMS.some(target => config[target] != null)) fail('(root)', '至少需要一个目标平台')
   const rootKeys = ['schemaVersion', 'engine', 'app', 'web', 'environments', 'capabilities', 'permissions',
     'navigation', 'theme', 'strings', 'wechat', 'push', 'screenCapture', 'android', 'ios', 'desktop', 'release']
   // Harmony and the Mini Program are opt-in platforms: existing configs need no placeholder, but a
   // present block is strict. An explicit `"miniprogram": null` (0.17.0/0.17.1 configs) stays valid.
-  const optional = ['harmony', 'miniprogram'].filter(key => key in config)
-  only(config, '(root)', [...rootKeys, ...optional])
+  only(config, '(root)', rootKeys, ['harmony', 'miniprogram', 'plugins', 'diagnostics'])
+  if (config.diagnostics != null) {
+    const settings = object(config.diagnostics, 'diagnostics')
+    only(settings, 'diagnostics', ['startupTimeoutMs', 'readiness'])
+    integer(settings.startupTimeoutMs, 'diagnostics.startupTimeoutMs', 3000, 120000)
+    if (!['auto', 'manual'].includes(settings.readiness)) fail('diagnostics.readiness', '必须是 auto 或 manual')
+  }
   const miniprogramEnabled = config.miniprogram !== undefined && config.miniprogram !== null
 
-  const app = object(config.app, 'app')
-  only(app, 'app', ['name', 'version'])
-  string(app.name, 'app.name', /^[^/\\"<>&]{1,30}$/, '1-30 个字符，不能含 / \\ " < > &')
-  string(app.version, 'app.version', VERSION, '必须是三段式版本号，例如 1.0.31')
+  validateApp(config.app)
 
   const web = object(config.web, 'web')
   only(web, 'web', ['command', 'outDir', 'version'])
-  if (!Array.isArray(web.command) || web.command.length === 0) fail('web.command', '必须是非空字符串数组（不经过 shell）')
-  web.command.forEach((part, i) => string(part, `web.command[${i}]`))
+  validateCommand(web.command, 'web.command')
   relativePath(web.outDir, 'web.outDir')
   // Web 版本（热更新比新旧用）：二选一，写清楚来源。CI 自动发热更新时用环境变量（如 1.0.$CI_PIPELINE_IID），
   // 变量没设就报错，不回退到 package.json。
@@ -147,12 +229,56 @@ function parseWebviewConfig(config, root, mode) {
   else if ('env' in version) string(version.env, 'web.version.env', ENV_VAR, '环境变量名只含大写字母、数字、_')
   else fail('web.version', '只能写 { "packageJson": "<路径>" } 或 { "env": "<变量名>" }')
 
-  const environments = object(config.environments, 'environments')
-  if (Object.keys(environments).length === 0) fail('environments', '至少一个环境')
-  for (const [name, env] of Object.entries(environments)) {
-    string(name, `environments 键 ${name}`, ENV_NAME, '小写字母开头，只含小写字母、数字、-')
-    object(env, `environments.${name}`)
-    only(env, `environments.${name}`, ['buildEnv', 'artifactEnvironment', 'desktop', ...('miniprogram' in env ? ['miniprogram'] : [])])
+  const capabilities = declarations(config.capabilities, 'capabilities', CAPABILITIES, '能力')
+  const declared = declarations(config.permissions, 'permissions', permissionNames, '权限')
+  const has = capability => capabilities.has(capability)
+  for (const [name, env] of environmentEntries(config)) {
+    only(env, `environments.${name}`, ['buildEnv', 'artifactEnvironment', 'desktop'],
+      ['miniprogram', 'appUpdate', 'remoteConfig', 'backgroundJobs'])
+    if ('backgroundJobs' in env) {
+      const at = 'environments.' + name + '.backgroundJobs'
+      const sources = object(env.backgroundJobs, at)
+      if (!has('backgroundJobs') || Object.keys(sources).length > 32) fail(at, '需启用 backgroundJobs，最多 32 个数据源')
+      for (const [key, url] of Object.entries(sources)) {
+        if (!/^[a-z][a-z0-9-]{0,31}$/.test(key) || !httpsUrl(url) || url.includes('?') || url.length > 1024) {
+          fail(at, '需要命名的 HTTPS 公开地址，不支持查询参数')
+        }
+      }
+    }
+    if ('remoteConfig' in env) {
+      const at = 'environments.' + name + '.remoteConfig'
+      const settings = object(env.remoteConfig, at)
+      only(settings, at, ['url', 'ttlSeconds', 'defaults'])
+      if (Buffer.byteLength(JSON.stringify(settings)) > 8192) fail(at, '内置配置最多 8 KiB')
+      if (settings.url !== null && typeof settings.url === 'object') {
+        const urls = object(settings.url, at + '.url')
+        if (!Object.keys(urls).length) fail(at + '.url', '需要至少一个平台地址')
+        for (const [platform, url] of Object.entries(urls)) {
+          if (!['android', 'ios', 'desktop'].includes(platform) || !config[platform] || !httpsUrl(url)) {
+            fail(at + '.url.' + platform, '需要已配置的原生平台和不含凭据的 HTTPS 地址')
+          }
+        }
+      } else if (settings.url !== null && !httpsUrl(settings.url)) {
+        fail(at + '.url', '需要不含凭据的 HTTPS 地址、平台地址映射或 null')
+      }
+      integer(settings.ttlSeconds, at + '.ttlSeconds', 1, 86400)
+      if (!validSettings(settings.defaults)) fail(at + '.defaults', '需要 1 到 100 个字符串、布尔或数字配置项')
+    }
+    if ('appUpdate' in env) {
+      const where = 'environments.' + name + '.appUpdate'
+      const updates = object(env.appUpdate, where)
+      for (const [target, value] of Object.entries(updates)) {
+        const at = where + '.' + target
+        if (!['android', 'ios', 'desktop'].includes(target) || !config[target]) fail(at, '需要已配置的原生目标')
+        only(object(value, at), at, ['manifestUrl', 'storeUrl'])
+        for (const key of ['manifestUrl', 'storeUrl']) {
+          const raw = string(value[key], at + '.' + key)
+          let url
+          try { url = new URL(raw) } catch {}
+          if (url?.protocol !== 'https:' || url.username || url.password) fail(at + '.' + key, '需要不含凭据的 HTTPS 地址')
+        }
+      }
+    }
     if (!miniprogramEnabled) {
       if (env.miniprogram !== undefined && env.miniprogram !== null) fail(`environments.${name}.miniprogram`, '没有启用 miniprogram 时省略或写 null')
     } else {
@@ -161,13 +287,7 @@ function parseWebviewConfig(config, root, mode) {
       httpsOrigin(mp.siteOrigin, `environments.${name}.miniprogram.siteOrigin`)
       nullable(mp.apiOrigin, `environments.${name}.miniprogram.apiOrigin`, httpsOrigin)
     }
-    const buildEnv = object(env.buildEnv, `environments.${name}.buildEnv`)
-    for (const [key, value] of Object.entries(buildEnv)) {
-      string(key, `environments.${name}.buildEnv 键 ${key}`, ENV_VAR, '环境变量名只含大写字母、数字、_')
-      if (key.startsWith('APPSHELL_')) fail(`environments.${name}.buildEnv.${key}`, 'APPSHELL_ 前缀保留给外壳注入')
-      string(value, `environments.${name}.buildEnv.${key}`)
-    }
-    string(env.artifactEnvironment, `environments.${name}.artifactEnvironment`, ENV_NAME)
+    validateBuildEnv(env.buildEnv, `environments.${name}.buildEnv`)
     if (config.desktop === null) {
       if (env.desktop !== null) fail(`environments.${name}.desktop`, '没有配置 desktop 时必须写 null')
     } else {
@@ -177,79 +297,20 @@ function parseWebviewConfig(config, root, mode) {
       string(desktop.publicOrigin, `environments.${name}.desktop.publicOrigin`, /^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/, '公网站点地址，如 https://example.com')
       string(desktop.apiTarget, `environments.${name}.desktop.apiTarget`, /^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/,
         '后端地址，形如 https://api.example.com（无路径，必须 https）')
-      const desktopEnv = object(desktop.buildEnv, `environments.${name}.desktop.buildEnv`)
-      for (const [key, value] of Object.entries(desktopEnv)) {
-        string(key, `environments.${name}.desktop.buildEnv 键 ${key}`, ENV_VAR, '环境变量名只含大写字母、数字、_')
-        if (key.startsWith('APPSHELL_')) fail(`environments.${name}.desktop.buildEnv.${key}`, 'APPSHELL_ 前缀保留给外壳注入')
-        string(value, `environments.${name}.desktop.buildEnv.${key}`)
-      }
+      validateBuildEnv(env.desktop.buildEnv, `environments.${name}.desktop.buildEnv`)
     }
   }
 
-  if (!Array.isArray(config.capabilities)) fail('capabilities', '必须是数组')
-  const seen = new Set()
-  for (const capability of config.capabilities) {
-    if (!CAPABILITIES.includes(capability)) fail('capabilities', `未知能力 ${capability}（可选：${CAPABILITIES.join(', ')}）`)
-    if (seen.has(capability)) fail('capabilities', `重复 ${capability}`)
-    seen.add(capability)
-  }
-  const has = capability => seen.has(capability)
-
-  if (!Array.isArray(config.permissions)) fail('permissions', '必须是数组')
-  const declared = new Set()
-  for (const permission of config.permissions) {
-    if (!PERMISSIONS.includes(permission)) fail('permissions', `未知权限 ${permission}（可选：${PERMISSIONS.join(', ')}）`)
-    if (declared.has(permission)) fail('permissions', `重复 ${permission}`)
-    declared.add(permission)
-  }
   if (has('recording') && !declared.has('microphone')) fail('permissions', '启用 recording 能力时必须声明 microphone')
   if (has('push') && !declared.has('notifications')) fail('permissions', '启用 push 能力时必须声明 notifications')
 
   if (has('push')) {
     const push = object(config.push, 'push')
-    only(push, 'push', ['android', 'ios'])
-    const android = object(push.android, 'push.android')
-    if (!PUSH_PROVIDERS.includes(android.provider)) fail('push.android.provider', `只支持 ${PUSH_PROVIDERS.join(' / ')}`)
-    if (android.provider === 'jpush') {
-      only(android, 'push.android', ['provider', 'appKey', 'channels'])
-      string(android.appKey, 'push.android.appKey', /^[0-9a-f]{24}$/, '极光 AppKey 为 24 位十六进制')
-      const channels = object(android.channels, 'push.android.channels')
-      for (const [name, value] of Object.entries(channels)) {
-        if (!PUSH_CHANNELS[name]) fail(`push.android.channels.${name}`, `未知厂商通道（可选：${Object.keys(PUSH_CHANNELS).join(', ')}）`)
-        object(value, `push.android.channels.${name}`)
-        only(value, `push.android.channels.${name}`, PUSH_CHANNELS[name])
-        for (const field of PUSH_CHANNELS[name]) {
-          if (field === 'servicesFile') relativePath(value[field], `push.android.channels.${name}.${field}`)
-          else string(value[field], `push.android.channels.${name}.${field}`, /^[A-Za-z0-9._-]{1,128}$/)
-        }
-      }
-    } else {
-      // 个推：AppID 与厂商通道参数进 manifestPlaceholders；点开通知的入口（厂商通道用 intent 跳转）由 tap 声明，
-      // 后端下发的 intent 必须指向这个 scheme://host/path，外壳只认这一个入口。
-      only(android, 'push.android', ['provider', 'appId', 'channels', 'notificationChannel', 'tap'])
-      string(android.appId, 'push.android.appId', /^[A-Za-z0-9]{10,40}$/, '个推 AppID')
-      const channels = object(android.channels, 'push.android.channels')
-      for (const [name, value] of Object.entries(channels)) {
-        if (!GETUI_CHANNELS[name]) fail(`push.android.channels.${name}`, `个推不支持这个厂商通道（可选：${Object.keys(GETUI_CHANNELS).join(', ')}）`)
-        object(value, `push.android.channels.${name}`)
-        only(value, `push.android.channels.${name}`, GETUI_CHANNELS[name])
-        for (const field of GETUI_CHANNELS[name]) string(value[field], `push.android.channels.${name}.${field}`, /^[A-Za-z0-9._-]{1,128}$/)
-      }
-      // 厂商通道（OPPO、小米分类）要求通知渠道在 App 里先建好；id 与后端下发时用的渠道一致
-      const channel = object(android.notificationChannel, 'push.android.notificationChannel')
-      only(channel, 'push.android.notificationChannel', ['id', 'name'])
-      string(channel.id, 'push.android.notificationChannel.id', /^[A-Za-z0-9_]{1,40}$/)
-      string(channel.name, 'push.android.notificationChannel.name', /^[^<>&"\\]{1,40}$/, '1-40 个字符')
-      const tap = object(android.tap, 'push.android.tap')
-      only(tap, 'push.android.tap', ['scheme', 'host', 'path'])
-      string(tap.scheme, 'push.android.tap.scheme', /^[a-z][a-z0-9+.-]{1,30}$/, '自定义 scheme，如 myapppush')
-      string(tap.host, 'push.android.tap.host', /^[a-z0-9][a-z0-9.-]{0,62}$/)
-      string(tap.path, 'push.android.tap.path', /^\/[A-Za-z0-9/_-]{0,62}$/, '以 / 开头')
-    }
-    const ios = object(push.ios, 'push.ios')
-    only(ios, 'push.ios', ['provider', 'environment'])
-    if (ios.provider !== 'apns') fail('push.ios.provider', 'iOS 只支持 apns（直连苹果推送）')
-    if (!['development', 'production'].includes(ios.environment)) fail('push.ios.environment', 'development 或 production')
+    const providers = ['android', 'ios'].filter(platform => config[platform] !== null)
+    if (!providers.length) fail('push', '需要启用 Android 或 iOS')
+    only(push, 'push', providers)
+    if (config.android !== null) validateAndroidPush(push)
+    if (config.ios !== null) validateIosPush(push)
   } else if (config.push !== null) {
     fail('push', '未启用 push 能力时必须写 null')
   }
@@ -313,6 +374,148 @@ function parseWebviewConfig(config, root, mode) {
     fail('screenCapture', '未启用 screenCapture 能力时必须写 null')
   }
 
+  if (config.android !== null) validateAndroid(config, mode)
+  const pluginSpecs = loadPlugins(config, root)
+  if (config.ios !== null) validateIos(config, declared, has, pluginSpecs)
+
+  if (config.desktop !== null) {
+    const desktop = object(config.desktop, 'desktop')
+    only(desktop, 'desktop', ['appId', 'version', 'web', 'apiPath', 'scheme', 'window', 'resources', 'hotUpdate', 'mac', 'extension'])
+    // macOS 专有：Info.plist 里除 permissions 推导出的那几条之外的权限说明（如系统声音 NSAudioCaptureUsageDescription），
+    // 以及各语言的权限弹窗文案（键是 .lproj 目录名，如 zh_CN；系统按系统语言取，取不到用 Info.plist 那份）。
+    const mac = object(desktop.mac, 'desktop.mac')
+    only(mac, 'desktop.mac', ['usageDescriptions', 'localizedUsageDescriptions'])
+    const usageText = (table, where) => {
+      for (const [key, text] of Object.entries(object(table, where))) {
+        string(key, `${where} 键 ${key}`, /^NS[A-Za-z]+UsageDescription$/)
+        string(text, `${where}.${key}`)
+      }
+    }
+    usageText(mac.usageDescriptions, 'desktop.mac.usageDescriptions')
+    for (const permission of ['microphone', 'camera']) {
+      const key = IOS_USAGE_KEYS[permission]
+      if (declared.has(permission) && !mac.usageDescriptions[key] && !config.ios?.usageDescriptions[key]) {
+        fail('desktop.mac.usageDescriptions.' + key, '声明了对应权限时必填')
+      }
+    }
+    for (const [dir, table] of Object.entries(object(mac.localizedUsageDescriptions, 'desktop.mac.localizedUsageDescriptions'))) {
+      string(dir, `desktop.mac.localizedUsageDescriptions 键 ${dir}`, /^[a-z]{2,3}(_[A-Za-z0-9]{2,4})?$/, '.lproj 目录名，如 zh_CN、en、es_419')
+      usageText(table, `desktop.mac.localizedUsageDescriptions.${dir}`)
+    }
+    // 业务扩展：通用能力组覆盖不了的原生代码（主进程模块 + 主窗口预加载脚本），由业务仓库构建、随包带上。
+    // 没有就写 null。见 docs/desktop-extension.md。
+    nullable(desktop.extension, 'desktop.extension', (value, where) => {
+      const ext = object(value, where)
+      only(ext, where, ['command', 'dir', 'asarUnpack'])
+      validateCommand(ext.command, `${where}.command`)
+      relativePath(ext.dir, `${where}.dir`)
+      if (!Array.isArray(ext.asarUnpack)) fail(`${where}.asarUnpack`, '必须是数组（没有就写 []）；相对扩展目录的 glob，这些文件不进 asar（要被执行的二进制）')
+      ext.asarUnpack.forEach((glob, i) => string(glob, `${where}.asarUnpack[${i}]`, /^[A-Za-z0-9_@.*-]+(\/[A-Za-z0-9_@.*-]+)*$/, '相对路径 glob，如 bin/**'))
+    })
+    string(desktop.appId, 'desktop.appId', APP_ID, '形如 ai.example.app')
+    // 桌面安装包自己的版本线（例如 ExampleApp 桌面 1.1.x、手机 1.0.x），与 app.version 分开
+    string(desktop.version, 'desktop.version', VERSION, '桌面安装包版本，三段式，如 1.1.57')
+    const web = object(desktop.web, 'desktop.web')
+    only(web, 'desktop.web', ['command', 'outDir'])
+    validateCommand(web.command, 'desktop.web.command')
+    relativePath(web.outDir, 'desktop.web.outDir')
+    string(desktop.apiPath, 'desktop.apiPath', /^\/[A-Za-z0-9/_-]+$/, '同源 API 前缀，如 /api/v1；本地站点把它转发到 apiTarget')
+    nullable(desktop.scheme, 'desktop.scheme', (v, w) => string(v, w, /^[a-z][a-z0-9+.-]{1,30}$/, '自定义 URL scheme，如 myapp'))
+    const win = object(desktop.window, 'desktop.window')
+    only(win, 'desktop.window', ['width', 'height', 'minWidth', 'minHeight'])
+    for (const key of Object.keys(win)) integer(win[key], `desktop.window.${key}`, 320, 8000)
+    if (win.minWidth > win.width || win.minHeight > win.height) fail('desktop.window', '最小尺寸不能大于默认尺寸')
+    relativePath(desktop.resources, 'desktop.resources')
+    // 桌面热更新：开了 hotUpdate 能力组就必须写清楚去哪查最新版、页面用哪个本地端点前缀；没开就写 null。
+    if (config.capabilities.includes('hotUpdate')) {
+      const hot = object(desktop.hotUpdate, 'desktop.hotUpdate')
+      validateUpdate(hot, 'desktop.hotUpdate', ['latestPath', 'endpointPrefix', 'apply'])
+      if (!['next-launch', 'prompt'].includes(hot.apply)) {
+        fail('desktop.hotUpdate.apply', 'next-launch（下载好后下次冷启动自动切换）或 prompt（等页面调 activate）')
+      }
+      string(hot.latestPath, 'desktop.hotUpdate.latestPath', /^\/[A-Za-z0-9/_.-]+(\?[A-Za-z0-9=&_.-]+)?$/,
+        '相对 desktop.apiPath 的查询路径，返回 { version, url }，如 /app/releases/latest?platform=desktop-webbundle')
+      string(hot.endpointPrefix, 'desktop.hotUpdate.endpointPrefix', /^\/__[a-z0-9-]+$/, '本地端点前缀，如 /__example')
+    } else if (desktop.hotUpdate !== null) {
+      fail('desktop.hotUpdate', '没有开 hotUpdate 能力组时写 null')
+    }
+  }
+
+  if (miniprogramEnabled) {
+    const mp = object(config.miniprogram, 'miniprogram')
+    only(mp, 'miniprogram', ['appId', 'version', 'libVersion', 'entryPath', 'extension'])
+    string(mp.appId, 'miniprogram.appId', /^wx[0-9a-f]{16}$/, '微信小程序 AppID（不是移动应用 AppID）')
+    string(mp.version, 'miniprogram.version', VERSION, '必须是三段式版本号')
+    string(mp.libVersion, 'miniprogram.libVersion', VERSION, '必须锁定三段式基础库版本')
+    if (!validateMiniProgramPath(mp.entryPath)) fail('miniprogram.entryPath', '必须是安全站内路径（如 /login），不能使用 URL、穿越路径或控制字符')
+    nullable(mp.extension, 'miniprogram.extension', (value, where) => {
+      const ext = object(value, where)
+      only(ext, where, ['command', 'dir'])
+      validateCommand(ext.command, `${where}.command`)
+      relativePath(ext.dir, `${where}.dir`)
+      if (ext.dir === '.' || ext.dir.split(/[\\/]/).filter(Boolean).length === 0) fail(`${where}.dir`, '不能使用仓库根目录')
+    })
+  }
+
+  if ('harmony' in config) validateHarmony(config, fail, mode)
+
+  validateRelease(config.release)
+
+  // Callers check `config.miniprogram === null` for "not enabled"; an omitted block means the same.
+  const result = { ...config, miniprogram: miniprogramEnabled ? config.miniprogram : null, root }
+  Object.defineProperty(result, 'pluginSpecs', { value: pluginSpecs })
+  return Object.freeze(result)
+}
+
+function validateAndroidPush(push) {
+  const android = object(push.android, 'push.android')
+  if (!PUSH_PROVIDERS.includes(android.provider)) fail('push.android.provider', `只支持 ${PUSH_PROVIDERS.join(' / ')}`)
+  if (android.provider === 'jpush') {
+    only(android, 'push.android', ['provider', 'appKey', 'channels'])
+    string(android.appKey, 'push.android.appKey', /^[0-9a-f]{24}$/, '极光 AppKey 为 24 位十六进制')
+    const channels = object(android.channels, 'push.android.channels')
+    for (const [name, value] of Object.entries(channels)) {
+      if (!PUSH_CHANNELS[name]) fail(`push.android.channels.${name}`, `未知厂商通道（可选：${Object.keys(PUSH_CHANNELS).join(', ')}）`)
+      object(value, `push.android.channels.${name}`)
+      only(value, `push.android.channels.${name}`, PUSH_CHANNELS[name])
+      for (const field of PUSH_CHANNELS[name]) {
+        if (field === 'servicesFile') relativePath(value[field], `push.android.channels.${name}.${field}`)
+        else string(value[field], `push.android.channels.${name}.${field}`, /^[A-Za-z0-9._-]{1,128}$/)
+      }
+    }
+  } else {
+    // 个推：AppID 与厂商通道参数进 manifestPlaceholders；点开通知的入口（厂商通道用 intent 跳转）由 tap 声明，
+    // 后端下发的 intent 必须指向这个 scheme://host/path，外壳只认这一个入口。
+    only(android, 'push.android', ['provider', 'appId', 'channels', 'notificationChannel', 'tap'])
+    string(android.appId, 'push.android.appId', /^[A-Za-z0-9]{10,40}$/, '个推 AppID')
+    const channels = object(android.channels, 'push.android.channels')
+    for (const [name, value] of Object.entries(channels)) {
+      if (!GETUI_CHANNELS[name]) fail(`push.android.channels.${name}`, `个推不支持这个厂商通道（可选：${Object.keys(GETUI_CHANNELS).join(', ')}）`)
+      object(value, `push.android.channels.${name}`)
+      only(value, `push.android.channels.${name}`, GETUI_CHANNELS[name])
+      for (const field of GETUI_CHANNELS[name]) string(value[field], `push.android.channels.${name}.${field}`, /^[A-Za-z0-9._-]{1,128}$/)
+    }
+    // 厂商通道（OPPO、小米分类）要求通知渠道在 App 里先建好；id 与后端下发时用的渠道一致
+    const channel = object(android.notificationChannel, 'push.android.notificationChannel')
+    only(channel, 'push.android.notificationChannel', ['id', 'name'])
+    string(channel.id, 'push.android.notificationChannel.id', /^[A-Za-z0-9_]{1,40}$/)
+    string(channel.name, 'push.android.notificationChannel.name', /^[^<>&"\\]{1,40}$/, '1-40 个字符')
+    const tap = object(android.tap, 'push.android.tap')
+    only(tap, 'push.android.tap', ['scheme', 'host', 'path'])
+    string(tap.scheme, 'push.android.tap.scheme', /^[a-z][a-z0-9+.-]{1,30}$/, '自定义 scheme，如 myapppush')
+    string(tap.host, 'push.android.tap.host', /^[a-z0-9][a-z0-9.-]{0,62}$/)
+    string(tap.path, 'push.android.tap.path', /^\/[A-Za-z0-9/_-]{0,62}$/, '以 / 开头')
+  }
+}
+
+function validateIosPush(push) {
+  const ios = object(push.ios, 'push.ios')
+  only(ios, 'push.ios', ['provider', 'environment'])
+  if (ios.provider !== 'apns') fail('push.ios.provider', 'iOS 只支持 apns（直连苹果推送）')
+  if (!['development', 'production'].includes(ios.environment)) fail('push.ios.environment', 'development 或 production')
+}
+
+function validateAndroid(config, mode) {
   const android = object(config.android, 'android')
   only(android, 'android', ['applicationId', 'versionCode', 'storageDir', 'resources', 'nativeHttp',
     ...(mode === 'apollo' ? [] : ['signing']), 'hotUpdate', 'legacyActivities', 'extension'])
@@ -347,21 +550,10 @@ function parseWebviewConfig(config, root, mode) {
     only(signing, 'android.signing', ['propertiesFile'])
     nullable(signing.propertiesFile, 'android.signing.propertiesFile', (v, w) => string(v, w))
   }
-  // 热更新：开了 hotUpdate 必填。apply=next-launch 时原生自己后台查、下载，下次冷启动切换；
-  // latestUrl 每个环境一条（壳里烘的是哪个环境，就查哪个环境），返回 { version, url }。
-  if (config.capabilities.includes('hotUpdate')) {
-    const hot = object(android.hotUpdate, 'android.hotUpdate')
-    only(hot, 'android.hotUpdate', ['apply', 'latestUrl'])
-    if (!['next-launch', 'prompt'].includes(hot.apply)) fail('android.hotUpdate.apply', 'next-launch 或 prompt')
-    const urls = object(hot.latestUrl, 'android.hotUpdate.latestUrl')
-    for (const name of Object.keys(config.environments)) {
-      string(urls[name], `android.hotUpdate.latestUrl.${name}`, /^https:\/\/[^\s"\\]+$/, '该环境查询最新热更新包的 https 地址')
-    }
-    for (const name of Object.keys(urls)) if (!(name in config.environments)) fail(`android.hotUpdate.latestUrl.${name}`, '不是已声明的环境')
-  } else if (android.hotUpdate !== null) {
-    fail('android.hotUpdate', '没有开 hotUpdate 能力组时写 null')
-  }
+  validateMobileUpdate(config, 'android')
+}
 
+function validateIos(config, declared, has, pluginSpecs) {
   const ios = object(config.ios, 'ios')
   only(ios, 'ios', ['bundleId', 'version', 'buildNumber', 'deploymentTarget', 'deviceFamily', 'teamId', 'resources', 'nativeHttp',
     'backgroundRecording', 'pullToRefresh', 'usageDescriptions', 'extension', 'hotUpdate'])
@@ -373,21 +565,7 @@ function parseWebviewConfig(config, root, mode) {
   if (!['1', '1,2'].includes(ios.deviceFamily)) fail('ios.deviceFamily', '只能是 "1"（iPhone）或 "1,2"（iPhone+iPad）')
   nullable(ios.teamId, 'ios.teamId', (v, w) => string(v, w, /^[A-Z0-9]{10}$/, 'Apple 团队 ID 为 10 位大写字母数字'))
   relativePath(ios.resources, 'ios.resources')
-  // 热更新：开了 hotUpdate 必填，语义与 android.hotUpdate 相同。bundleAppId 是接受的热更新包清单里的 appId：
-  // iOS 与 Android 用同一份 shell 构建时填 android.applicationId（共用 Android 那条热更新包，不必另发一份）。
-  if (config.capabilities.includes('hotUpdate')) {
-    const hot = object(ios.hotUpdate, 'ios.hotUpdate')
-    only(hot, 'ios.hotUpdate', ['apply', 'latestUrl', 'bundleAppId'])
-    if (!['next-launch', 'prompt'].includes(hot.apply)) fail('ios.hotUpdate.apply', 'next-launch 或 prompt')
-    string(hot.bundleAppId, 'ios.hotUpdate.bundleAppId', BUNDLE_ID, '接受的热更新包的 appId')
-    const urls = object(hot.latestUrl, 'ios.hotUpdate.latestUrl')
-    for (const name of Object.keys(config.environments)) {
-      string(urls[name], `ios.hotUpdate.latestUrl.${name}`, /^https:\/\/[^\s"\\]+$/, '该环境查询最新热更新包的 https 地址')
-    }
-    for (const name of Object.keys(urls)) if (!(name in config.environments)) fail(`ios.hotUpdate.latestUrl.${name}`, '不是已声明的环境')
-  } else if (ios.hotUpdate !== null) {
-    fail('ios.hotUpdate', '没有开 hotUpdate 能力组时写 null')
-  }
+  validateMobileUpdate(config, 'ios')
   // 业务扩展：通用能力组覆盖不了的原生代码（Swift 源码 + Capacitor 插件），由业务仓库提供。没有就写 null。
   nullable(ios.extension, 'ios.extension', (value, where) => {
     const ext = object(value, where)
@@ -430,100 +608,13 @@ function parseWebviewConfig(config, root, mode) {
     string(text, `ios.usageDescriptions.${key}`)
   }
   const expectedKeys = [...declared].map(name => IOS_USAGE_KEYS[name]).filter(Boolean)
+  for (const spec of pluginSpecs) expectedKeys.push(...(spec.platforms.ios?.usageDescriptions ?? []))
   for (const key of expectedKeys) {
     if (!usage[key]) fail(`ios.usageDescriptions.${key}`, '声明了对应权限时必填')
   }
   for (const key of Object.keys(usage)) {
     if (!expectedKeys.includes(key)) fail(`ios.usageDescriptions.${key}`, '没有声明对应权限；多余的说明会让审核以为 App 用了该能力')
   }
-
-  if (config.desktop !== null) {
-    const desktop = object(config.desktop, 'desktop')
-    only(desktop, 'desktop', ['appId', 'version', 'web', 'apiPath', 'scheme', 'window', 'resources', 'hotUpdate', 'mac', 'extension'])
-    // macOS 专有：Info.plist 里除 permissions 推导出的那几条之外的权限说明（如系统声音 NSAudioCaptureUsageDescription），
-    // 以及各语言的权限弹窗文案（键是 .lproj 目录名，如 zh_CN；系统按系统语言取，取不到用 Info.plist 那份）。
-    const mac = object(desktop.mac, 'desktop.mac')
-    only(mac, 'desktop.mac', ['usageDescriptions', 'localizedUsageDescriptions'])
-    const usageText = (table, where) => {
-      for (const [key, text] of Object.entries(object(table, where))) {
-        string(key, `${where} 键 ${key}`, /^NS[A-Za-z]+UsageDescription$/)
-        string(text, `${where}.${key}`)
-      }
-    }
-    usageText(mac.usageDescriptions, 'desktop.mac.usageDescriptions')
-    for (const [dir, table] of Object.entries(object(mac.localizedUsageDescriptions, 'desktop.mac.localizedUsageDescriptions'))) {
-      string(dir, `desktop.mac.localizedUsageDescriptions 键 ${dir}`, /^[a-z]{2,3}(_[A-Za-z0-9]{2,4})?$/, '.lproj 目录名，如 zh_CN、en、es_419')
-      usageText(table, `desktop.mac.localizedUsageDescriptions.${dir}`)
-    }
-    // 业务扩展：通用能力组覆盖不了的原生代码（主进程模块 + 主窗口预加载脚本），由业务仓库构建、随包带上。
-    // 没有就写 null。见 docs/desktop-extension.md。
-    nullable(desktop.extension, 'desktop.extension', (value, where) => {
-      const ext = object(value, where)
-      only(ext, where, ['command', 'dir', 'asarUnpack'])
-      if (!Array.isArray(ext.command) || ext.command.length === 0) fail(`${where}.command`, '必须是非空字符串数组（不经过 shell）；产出 dir 目录')
-      ext.command.forEach((part, i) => string(part, `${where}.command[${i}]`))
-      relativePath(ext.dir, `${where}.dir`)
-      if (!Array.isArray(ext.asarUnpack)) fail(`${where}.asarUnpack`, '必须是数组（没有就写 []）；相对扩展目录的 glob，这些文件不进 asar（要被执行的二进制）')
-      ext.asarUnpack.forEach((glob, i) => string(glob, `${where}.asarUnpack[${i}]`, /^[A-Za-z0-9_@.*-]+(\/[A-Za-z0-9_@.*-]+)*$/, '相对路径 glob，如 bin/**'))
-    })
-    string(desktop.appId, 'desktop.appId', APP_ID, '形如 ai.example.app')
-    // 桌面安装包自己的版本线（例如 ExampleApp 桌面 1.1.x、手机 1.0.x），与 app.version 分开
-    string(desktop.version, 'desktop.version', VERSION, '桌面安装包版本，三段式，如 1.1.57')
-    const web = object(desktop.web, 'desktop.web')
-    only(web, 'desktop.web', ['command', 'outDir'])
-    if (!Array.isArray(web.command) || web.command.length === 0) fail('desktop.web.command', '必须是非空字符串数组（不经过 shell）')
-    web.command.forEach((part, i) => string(part, `desktop.web.command[${i}]`))
-    relativePath(web.outDir, 'desktop.web.outDir')
-    string(desktop.apiPath, 'desktop.apiPath', /^\/[A-Za-z0-9/_-]+$/, '同源 API 前缀，如 /api/v1；本地站点把它转发到 apiTarget')
-    nullable(desktop.scheme, 'desktop.scheme', (v, w) => string(v, w, /^[a-z][a-z0-9+.-]{1,30}$/, '自定义 URL scheme，如 myapp'))
-    const win = object(desktop.window, 'desktop.window')
-    only(win, 'desktop.window', ['width', 'height', 'minWidth', 'minHeight'])
-    for (const key of Object.keys(win)) integer(win[key], `desktop.window.${key}`, 320, 8000)
-    if (win.minWidth > win.width || win.minHeight > win.height) fail('desktop.window', '最小尺寸不能大于默认尺寸')
-    relativePath(desktop.resources, 'desktop.resources')
-    // 桌面热更新：开了 hotUpdate 能力组就必须写清楚去哪查最新版、页面用哪个本地端点前缀；没开就写 null。
-    if (config.capabilities.includes('hotUpdate')) {
-      const hot = object(desktop.hotUpdate, 'desktop.hotUpdate')
-      only(hot, 'desktop.hotUpdate', ['latestPath', 'endpointPrefix', 'apply'])
-      if (!['next-launch', 'prompt'].includes(hot.apply)) {
-        fail('desktop.hotUpdate.apply', 'next-launch（下载好后下次冷启动自动切换）或 prompt（等页面调 activate）')
-      }
-      string(hot.latestPath, 'desktop.hotUpdate.latestPath', /^\/[A-Za-z0-9/_.-]+(\?[A-Za-z0-9=&_.-]+)?$/,
-        '相对 desktop.apiPath 的查询路径，返回 { version, url }，如 /app/releases/latest?platform=desktop-webbundle')
-      string(hot.endpointPrefix, 'desktop.hotUpdate.endpointPrefix', /^\/__[a-z0-9-]+$/, '本地端点前缀，如 /__example')
-    } else if (desktop.hotUpdate !== null) {
-      fail('desktop.hotUpdate', '没有开 hotUpdate 能力组时写 null')
-    }
-  }
-
-  if (miniprogramEnabled) {
-    const mp = object(config.miniprogram, 'miniprogram')
-    only(mp, 'miniprogram', ['appId', 'version', 'libVersion', 'entryPath', 'extension'])
-    string(mp.appId, 'miniprogram.appId', /^wx[0-9a-f]{16}$/, '微信小程序 AppID（不是移动应用 AppID）')
-    string(mp.version, 'miniprogram.version', VERSION, '必须是三段式版本号')
-    string(mp.libVersion, 'miniprogram.libVersion', VERSION, '必须锁定三段式基础库版本')
-    if (!validateMiniProgramPath(mp.entryPath)) fail('miniprogram.entryPath', '必须是安全站内路径（如 /login），不能使用 URL、穿越路径或控制字符')
-    nullable(mp.extension, 'miniprogram.extension', (value, where) => {
-      const ext = object(value, where)
-      only(ext, where, ['command', 'dir'])
-      if (!Array.isArray(ext.command) || ext.command.length === 0) fail(`${where}.command`, '必须是非空字符串数组（不经过 shell）')
-      ext.command.forEach((part, i) => string(part, `${where}.command[${i}]`))
-      relativePath(ext.dir, `${where}.dir`)
-      if (ext.dir === '.' || ext.dir.split(/[\\/]/).filter(Boolean).length === 0) fail(`${where}.dir`, '不能使用仓库根目录')
-    })
-  }
-
-  if ('harmony' in config) validateHarmony(config, fail, mode)
-
-  if (config.release !== null) {
-    const release = object(config.release, 'release')
-    only(release, 'release', ['artifactService', 'artifactProject'])
-    string(release.artifactService, 'release.artifactService', /^https:\/\/[a-z0-9.-]+(:\d+)?$/, 'Artifact Service 地址，例如 https://artifacts.example.com')
-    string(release.artifactProject, 'release.artifactProject', SLUG, 'Artifact Service 项目 slug')
-  }
-
-  // Callers check `config.miniprogram === null` for "not enabled"; an omitted block means the same.
-  return Object.freeze({ ...config, miniprogram: miniprogramEnabled ? config.miniprogram : null, root })
 }
 
 // nsh 应用：界面、能力（权限）、热更新密钥信任都写在 nsh 自己的 nsh.json 里，这里只管
@@ -532,10 +623,7 @@ const NSH_VERSION = /^\d+\.\d+\.\d+$/
 
 function parseNshConfig(config, root) {
   only(config, '(root)', ['schemaVersion', 'engine', 'app', 'nsh', 'environments', 'android', 'ios', 'desktop', 'ota', 'release'])
-  const app = object(config.app, 'app')
-  only(app, 'app', ['name', 'version'])
-  string(app.name, 'app.name', /^[^/\\"<>&]{1,30}$/, '1-30 个字符，不能含 / \\ " < > &')
-  string(app.version, 'app.version', VERSION, '必须是三段式版本号，例如 1.0.0')
+  validateApp(config.app)
 
   const nsh = object(config.nsh, 'nsh')
   only(nsh, 'nsh', ['version', 'dir', 'entry'])
@@ -543,18 +631,13 @@ function parseNshConfig(config, root) {
   relativePath(nsh.dir, 'nsh.dir')
   nullable(nsh.entry, 'nsh.entry', (v, w) => string(v, w, /^[A-Za-z0-9_./-]+\.tsx$/, 'TSX 入口文件，相对 nsh.dir；Rust 应用写 null'))
 
-  const environments = object(config.environments, 'environments')
-  if (Object.keys(environments).length === 0) fail('environments', '至少一个环境')
-  for (const [name, env] of Object.entries(environments)) {
-    string(name, `environments 键 ${name}`, ENV_NAME, '小写字母开头，只含小写字母、数字、-')
-    object(env, `environments.${name}`)
+  for (const [name, env] of environmentEntries(config)) {
     only(env, `environments.${name}`, ['values', 'artifactEnvironment'])
     const values = object(env.values, `environments.${name}.values`)
     for (const [key, value] of Object.entries(values)) {
       string(key, `environments.${name}.values 键 ${key}`, /^[A-Za-z][A-Za-z0-9_]*$/)
       if (!['string', 'number', 'boolean'].includes(typeof value)) fail(`environments.${name}.values.${key}`, '只能是字符串、数字或布尔')
     }
-    string(env.artifactEnvironment, `environments.${name}.artifactEnvironment`, ENV_NAME)
   }
 
   const android = object(config.android, 'android')
@@ -587,27 +670,11 @@ function parseNshConfig(config, root) {
   // 字段先占位为 null，等 nsh 正式版带上 OTA 再开。
   if (config.ota !== null) fail('ota', 'nsh 0.4.0 还没有 OTA 下发能力，先写 null')
 
-  if (config.release !== null) {
-    const release = object(config.release, 'release')
-    only(release, 'release', ['artifactService', 'artifactProject'])
-    string(release.artifactService, 'release.artifactService', /^https:\/\/[a-z0-9.-]+(:\d+)?$/, 'Artifact Service 地址，例如 https://artifacts.example.com')
-    string(release.artifactProject, 'release.artifactProject', SLUG, 'Artifact Service 项目 slug')
-  }
+  validateRelease(config.release)
   return Object.freeze({ ...config, root })
 }
 
-export function findConfigRoot(start) {
-  let dir = path.resolve(start)
-  for (;;) {
-    if (fs.existsSync(path.join(dir, CONFIG_FILE))) return dir
-    const parent = path.dirname(dir)
-    if (parent === dir) throw new ConfigError(`从 ${start} 向上找不到 ${CONFIG_FILE}`)
-    dir = parent
-  }
-}
-
-export function loadConfig(start) {
-  const root = findConfigRoot(start)
+export function loadConfig(root) {
   const file = path.join(root, CONFIG_FILE)
   let raw
   try {

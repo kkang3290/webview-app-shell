@@ -15,6 +15,9 @@ final class ShellWebViewController: CAPBridgeViewController {
     override func capacitorDidLoad() {
         self.bridge?.registerPluginInstance(StatusBarThemePlugin())
         self.bridge?.registerPluginInstance(PermissionsPlugin())
+        if AppShellConfig.startupTimeoutMs > 0 {
+            self.bridge?.registerPluginInstance(ShellDiagnosticsPlugin())
+        }
         // 能力组插件由 appshell prebuild 按 appshell.config.json 生成。
         if let bridge = self.bridge { AppShellPlugins.register(on: bridge) }
         if let webView = self.webView {

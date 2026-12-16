@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "bridgeVersion": 1,
+  "name": "ShellSecureStorage",
+  "version": "1.0.0",
+  "permissions": [],
+  "methods": ["isAvailable", "get", "set", "remove"],
+  "platforms": {
+    "android": { "className": "org.appshell.kit.secure.SecureStoragePlugin" },
+    "ios": { "className": "ShellSecureStoragePlugin" },
+    "desktop": {}
+  }
+}

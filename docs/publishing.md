@@ -2,6 +2,24 @@
 
 本项目不提供默认托管服务。`build` 和 `webbundle` 在本机输出产物即可；将 `release` 设为 `null`，无需配置制品服务。
 
+## 多目标流水线
+
+在 WebView 项目根目录执行。默认只构建并核验，不会上传。项目须处于干净的 Git 提交，构建目录应列入 `.gitignore`。
+
+```sh
+appshell pipeline --env test --target android:webbundle --target ios:webbundle
+```
+
+每个 `--target` 接受一个平台和一个类型。支持 Android、iOS、桌面的 `app` 与 `webbundle`，以及 `harmony:app`、`miniprogram:app`。原有的工具链、签名和权限约束仍然适用。桌面安装包可以指定 `--os`，微信上传需同时提供 `--robot` 和 `--notes`。iOS 安装包直接走 TestFlight，微信小程序直接走微信，这两个目标不支持候选渠道。
+
+- 默认模式或 `--dry-run` 会逐项构建、记录 SHA-256、重新核验全部文件和源提交。没有配置制品服务也能在本地演练。
+- 加 `--execute --candidate --token-env ARTIFACT_TOKEN` 发布到制品服务的候选版本，保留线上渠道。
+- 加 `--execute --token-env ARTIFACT_TOKEN` 发布并更新制品服务的 stable 渠道，回读校验。Apollo 项目使用已有凭据引用。仅在需要实际分发时使用 `--execute`。
+
+输出 `.appshell/out/pipeline-<环境>.json`，记录提交、目标、文件名、大小、摘要和阶段状态。流水线为同一输出目录和环境加锁。构建或核验失败时尚未开始上传。发布按目标顺序执行，任一失败即停止，已经发布的目标不会自动撤回。请按清单和服务端实际状态核对后再重试。如果进程异常退出留下同名 `.lock` 目录，先确认没有其他运行中的发布进程再清理。
+
+仓库的 [CI 检查](../.github/workflows/check.yml) 在推送或拉取请求时运行测试并演练双端热更新构建。[业务项目工作流模板](../examples/ci/release.yml) 可复制到业务仓库的 `.github/workflows/`。示例使用 `production` 环境、已锁定的 npm 依赖和环境中的 `ARTIFACT_TOKEN`，手动运行默认为演练。业务项目应按自己的环境名、构建命令和发布权限调整。
+
 ## 安装包与 WebBundle
 
 ```json
@@ -52,7 +70,8 @@ appshell publish desktop --env test --kind webbundle --token-env ARTIFACT_TOKEN
 - Android/iOS：`latestUrl` 配置每个环境的查询地址，使用 zip。
 - 桌面：向 `apiTarget + apiPath + latestPath` 查询，使用 ustar 格式 tar.gz。
 - 下载包旁需有 `.sha256`，包内必须包含 `appshell-build.json` 与 `index.html`。
-- iOS 可配置 `bundleAppId` 复用 Android 包；CLI 未提供单独的 iOS WebBundle 发布通道。
+- iOS 支持独立的 `ios-webbundle` 通道，也可以用 `bundleAppId` 复用 Android 包。
+- 查询服务可返回 `rollout` 和 `compatibility`。CLI 生成的 `.latest.json` 供后端使用，详见[灰度与回滚](hot-update.md)。
 - 摘要不是发布者签名；存储、后端和 TLS 信任链被攻破时，当前机制不能独立证明发布者身份。
 
 ## 其他平台

@@ -81,7 +81,7 @@ export function apolloContext({ provenance, tools, credentialRefs, loadCredentia
       return { storeFile: c.paths.storeFile, certpath: c.paths.certpath, profile: c.paths.profile, ...c.fields }
     },
     harmonySigningStatus: () => credentialRefs.harmony ? null : 'Harmony 签名未在 Apollo _credentials 配置：只能打 debug 未签名包',
-    androidSigningProperties: (config, type) => {
+    androidSigningProperties: (_config, type) => {
       if (type !== 'release') return null
       const c = files('android')
       if (!c) fail('release 包需要签名：Apollo 构建配置的 _credentials 里没有 android')

@@ -294,7 +294,10 @@ const App = {
 const WebBundleUpdater = {
   getInfo: () => invoke('appshell:webbundle:info'),
   pending: () => invoke('appshell:webbundle:pending'),
-  activate: () => invoke('appshell:webbundle:activate'),
+  check: () => invoke('appshell:webbundle:check'),
+  history: () => invoke('appshell:webbundle:history'),
+  rollback: data => invoke('appshell:webbundle:rollback', data),
+  activate: data => invoke('appshell:webbundle:activate', data),
   notifyReady: () => invoke('appshell:webbundle:notifyReady'),
 }
 
@@ -351,17 +354,42 @@ const capabilities = (process.argv.find(arg => arg.startsWith('--appshell-capabi
 
 const windowId = (process.argv.find(arg => arg.startsWith('--appshell-window-id=')) ?? '').slice('--appshell-window-id='.length) || 'main'
 
+const diagnosticsEnabled = /* appshell:diagnostics */ false
+const pluginSpecs = /* appshell:plugins */ []
+const customPlugins = Object.fromEntries(pluginSpecs.map(({ name, methods }) => [name,
+  Object.fromEntries(methods.map(method => [method, data => invoke('appshell:plugin:' + name + ':' + method, data)])),
+]))
+
 contextBridge.exposeInMainWorld('appshell', {
   platform: 'desktop',
   /** 这个页面所在的窗口：'main' 或辅助窗口的 id（网页据此决定渲染主界面还是浮窗）。 */
   windowId,
   os: process.platform,
   plugins: {
+    ...customPlugins,
+    ...(capabilities.includes('backgroundJobs') ? {
+      BackgroundJobs: Object.fromEntries(['schedule', 'list', 'get', 'remove', 'cancel'].map(method =>
+        [method, data => invoke('appshell:jobs:' + method, data)])),
+    } : {}),
+    ...(diagnosticsEnabled && windowId === 'main' ? {
+      ShellDiagnostics: {
+        markReady: () => invoke('appshell:diagnostics:markReady'),
+        getReport: () => invoke('appshell:diagnostics:getReport'),
+        clear: () => invoke('appshell:diagnostics:clear'),
+      },
+    } : {}),
+    ShellRuntime: {
+      getInfo: () => invoke('appshell:runtime:getInfo'),
+      getDevice: () => invoke('appshell:runtime:getDevice'),
+      storage: data => invoke('appshell:runtime:storage', data),
+      openUpdate: () => invoke('appshell:runtime:openUpdate'),
+      navigation: data => invoke('appshell:runtime:navigation', data),
+    },
     Permissions,
     App,
     ...(capabilities.includes('recording') ? { NativeRecorder } : {}),
     ...(capabilities.includes('backgroundUpload') ? { BackgroundUpload } : {}),
-    ...(capabilities.includes('hotUpdate') ? { WebBundleUpdater } : {}),
+    ...(capabilities.includes('hotUpdate') && windowId === 'main' ? { WebBundleUpdater } : {}),
     ...(capabilities.includes('windows') ? { Windows } : {}),
     ...(capabilities.includes('system') ? { SystemShell } : {}),
     ...(capabilities.includes('screenCapture') ? { ScreenCapture } : {}),

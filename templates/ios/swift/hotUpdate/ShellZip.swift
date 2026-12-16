@@ -38,7 +38,7 @@ enum ShellZip {
             // zip-slip：条目名里的 ../、绝对路径、反斜杠都可能把文件写出目标目录
             let parts = name.split(separator: "/", omittingEmptySubsequences: true)
             guard !name.hasPrefix("/"), !name.contains("\\"), !parts.contains(".."), !parts.isEmpty else { throw Failure.unsafePath(name) }
-            let target = directory.appendingPathComponent(parts.joined(separator: "/")).standardizedFileURL
+            let target = directory.standardizedFileURL.appendingPathComponent(parts.joined(separator: "/")).standardizedFileURL
             guard target.path.hasPrefix(root) else { throw Failure.unsafePath(name) }
             if name.hasSuffix("/") {
                 try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)

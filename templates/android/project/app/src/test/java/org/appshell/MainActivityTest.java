@@ -37,6 +37,14 @@ public class MainActivityTest {
     }
 
     @Test
+    public void queryDelimitersInAValueDoNotOpenAChildRoute() {
+        String origin = "https://localhost";
+        assertTrue(MainActivity.isRootPage(origin + "/profile?other=a%26tab%3Dfacts", origin, ROOT_PAGES));
+        assertFalse(MainActivity.isRootPage(origin + "/timeline?id", origin, ROOT_PAGES));
+        assertFalse(MainActivity.isRootPage(origin + "/profile?tab=%66acts", origin, ROOT_PAGES));
+    }
+
+    @Test
     public void rootBackRequiresSecondPressWithinWindow() {
         assertFalse(MainActivity.shouldReturnToDesktop(-1L, 1_000L));
         assertTrue(MainActivity.shouldReturnToDesktop(1_000L, 3_000L));

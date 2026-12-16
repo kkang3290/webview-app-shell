@@ -1,0 +1,60 @@
+# 在业务项目中放到 .github/workflows/release.yml。项目应锁定 webview-app-shell 依赖。
+name: Publish mobile WebBundles
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Release mode
+        required: true
+        type: choice
+        default: dry-run
+        options:
+          - dry-run
+          - candidate
+          - stable
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    environment: production
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22.18.0
+          cache: npm
+      - run: npm ci
+      - run: npm run check --if-present
+      - name: Build, verify and deliver
+        shell: bash
+        env:
+          RELEASE_MODE: ${{ inputs.mode }}
+          ARTIFACT_TOKEN: ${{ inputs.mode != 'dry-run' && secrets.ARTIFACT_TOKEN || '' }}
+        run: |
+          set -eu
+          case "$RELEASE_MODE" in
+            dry-run) flags=(--dry-run) ;;
+            candidate) flags=(--execute --candidate --token-env ARTIFACT_TOKEN) ;;
+            stable) flags=(--execute --token-env ARTIFACT_TOKEN) ;;
+            *) exit 2 ;;
+          esac
+          ./node_modules/.bin/appshell pipeline --env production \
+            --target android:webbundle --target ios:webbundle "${flags[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-report
+          path: .appshell/out/pipeline-production.json
+          include-hidden-files: true
+          if-no-files-found: warn

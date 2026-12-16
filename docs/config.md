@@ -1,6 +1,6 @@
 # appshell.config.json 字段
 
-除明确可省略的平台段外，字段须显式提供（允许 `null` 的已注明）；未知字段报错。完整示例：[基础配置](../examples/basic/appshell.config.json)。
+WebView 项目的 android、ios、desktop、harmony 和 miniprogram 段按需提供，至少启用一个平台。android、ios 和 desktop 还可显式写 null。未启用桌面时各环境的 desktop 仍写 null。其余未标明可省略的字段须显式提供（允许 `null` 的已注明）；未知字段报错。完整示例：[基础配置](../examples/basic/appshell.config.json)。
 
 | 字段 | 说明 |
 | --- | --- |
@@ -12,16 +12,21 @@
 | `web.version` | Web 版本号（热更新比新旧用）的来源，二选一：`{ "packageJson": "package.json" }` 或 `{ "env": "APPSHELL_WEB_VERSION" }`（CI 自动发热更新时用，如 `1.0.$CI_PIPELINE_IID`；没设就报错） |
 | `environments.<名>.buildEnv` | 该环境构建 Web 时额外注入的环境变量；`APPSHELL_` 前缀保留 |
 | `environments.<名>.artifactEnvironment` | 发版时 Artifact Service 的环境名 |
-| `capabilities` | 能力组数组：`recording` / `hotUpdate` / `wechat` / `backgroundUpload` / `push`，以及通用能力 v2（[capabilities-v2.md](capabilities-v2.md)）：`windows`（桌面多窗口）/ `system`（桌面托盘、主窗口控制、退出确认、隐私设置）/ `screenCapture`（三端屏幕共享，见 [screen-capture.md](screen-capture.md)）。某端没有实现的能力组不会进该端工程，网页按插件是否存在降级 |
+| `environments.<名>.remoteConfig` | 可选。提供 `url`、`ttlSeconds` 和 `defaults`。URL 支持按平台设置或写 `null` 仅使用内置值。详见[远程配置与功能开关](services.md#远程配置与功能开关) |
+| `environments.<名>.appUpdate.<平台>` | 可选。为已配置的 android、ios 或 desktop 提供 `manifestUrl` 和 `storeUrl`，均为不含凭据的 HTTPS 地址。详见[应用安装包升级](delivery.md#应用安装包升级) |
+| `<平台>.hotUpdate.compatibility`、`rollout` | Android、iOS 和 desktop 可选，分别设置壳版本约束和更新描述中的初始百分比，详见[热更新指南](hot-update.md) |
+| `diagnostics` | 可选。配置 `startupTimeoutMs` 和 `readiness` 启用[启动诊断与恢复](diagnostics.md)，省略或写 `null` 时关闭 |
+| `plugins` | 可选，可混合使用[内置插件](native-plugins.md)标识与项目相对目录，例如 `["builtin:photos", "plugins/echo"]`，见[运行时指南](runtime.md) |
+| `capabilities` | 能力组数组：`recording` / `hotUpdate` / `wechat` / `backgroundUpload` / [`backgroundJobs`](platform.md#系统后台任务) / `push`，以及通用能力 v2（[capabilities-v2.md](capabilities-v2.md)）：`windows`（桌面多窗口）/ `system`（桌面托盘、主窗口控制、退出确认、隐私设置）/ `screenCapture`（三端屏幕共享，见 [screen-capture.md](screen-capture.md)）。某端没有实现的能力组不会进该端工程，网页按插件是否存在降级 |
 | `permissions` | 用到的系统权限：`microphone` / `camera` / `notifications` / `photos` / `location`；`recording` 需要 microphone，`push` 需要 notifications |
-| `navigation.nativeBackEvent` | Android 返回键先派发给页面的事件名，页面 `preventDefault` 即拦截 |
-| `navigation.rootPages[]` | 根页：`path` + `childQuery`（带这些 query 视为子页，写 `key` 或 `key=value`） |
+| `navigation.nativeBackEvent` | Android 系统返回键与 `shell.navigation.back()` 派发给页面的事件名。监听器可同步调用 `preventDefault()` 拦截 |
+| `navigation.rootPages[]` | `path` 和 `childQuery` 决定[导航根页](navigation-and-files.md)。带指定参数时视为子页，可写 `key` 或 `key=value` |
 | `navigation.shortcuts[]` | Android 桌面长按快捷方式，最多 4 个；`icon` 只能用系统图标 |
 | `theme.*` | 启动画面与原生底色，`#RRGGBB` |
 | `strings.*` | 原生文案；启用 `recording` 时需要通知渠道、标题、正文；启用 `screenCapture` 时需要 `screenCaptureNotificationChannel` / `screenCaptureNotificationTitle` / `screenCaptureNotificationText` / `screenCaptureStop` |
 | `screenCapture` | 启用 `screenCapture` 时 `{ allowedHosts, broadcastName }`，否则 `null`。`allowedHosts`：推流 / 续租 / 回放上传允许的域名（含子域）；`broadcastName`：iOS 广播面板里的扩展名 |
 | `wechat` | 启用 `wechat` 时 `{ "appId": "wx…" }`，否则 `null` |
-| `push` | 启用 `push` 时必填，否则 `null`。`android.provider` 可为 `jpush` 或 `getui`；使用极光时为 `jpush`，`android.appKey` 为极光 AppKey，`android.channels` 可含 `xiaomi {appId, appKey}`、`oppo {appId, appKey, appSecret}`（自动加 OP-）、`vivo {appId, appKey}`、`honor {appId}`、`meizu {appId, appKey}`（自动加 MZ-）、`huawei {servicesFile}`（agconnect-services.json 相对路径）；`ios.provider` 固定 `apns`，`ios.environment` 为 `development` / `production`。**个推**：`android` 写 `{ "provider": "getui", "appId", "channels", "notificationChannel": { id, name }, "tap": { scheme, host, path } }`，`channels` 可含 `huawei {appId}`、`xiaomi {appId, appKey}`、`oppo {appKey, appSecret}`、`vivo {appId, appKey}`、`honor {appId}`；`tap` 是厂商通道点开通知的入口（后端下发的 intent 指向 `scheme://host/path`，URI 查询参数与字符串 extras 作为通知 `data`） |
+| `push` | 启用 `push` 时只填写已启用的 Android 和 iOS 目标的提供商配置，否则 `null`。`android.provider` 可为 `jpush` 或 `getui`；使用极光时为 `jpush`，`android.appKey` 为极光 AppKey，`android.channels` 可含 `xiaomi {appId, appKey}`、`oppo {appId, appKey, appSecret}`（自动加 OP-）、`vivo {appId, appKey}`、`honor {appId}`、`meizu {appId, appKey}`（自动加 MZ-）、`huawei {servicesFile}`（agconnect-services.json 相对路径）；`ios.provider` 固定 `apns`，`ios.environment` 为 `development` / `production`。**个推**：`android` 写 `{ "provider": "getui", "appId", "channels", "notificationChannel": { id, name }, "tap": { scheme, host, path } }`，`channels` 可含 `huawei {appId}`、`xiaomi {appId, appKey}`、`oppo {appKey, appSecret}`、`vivo {appId, appKey}`、`honor {appId}`；`tap` 是厂商通道点开通知的入口（后端下发的 intent 指向 `scheme://host/path`，URI 查询参数与字符串 extras 作为通知 `data`） |
 | `android.applicationId` | 安装包名 |
 | `android.versionCode` | 单调递增整数，必须高于已发布的包 |
 | `android.storageDir` | 录音与图片在 Documents / Pictures 下的目录名 |
@@ -40,7 +45,7 @@
 | `ios.nativeHttp` | `capacitor://localhost` 不在后端 CORS 白名单时设为 true |
 | `ios.backgroundRecording` | 启用后写入 `UIBackgroundModes: audio`，`NativeRecorder` 在后台 / 锁屏继续采集；需要 `recording` 能力。上架审核需说明录音用途 |
 | `ios.pullToRefresh` | `enabled` + `blockSelector`（页面出现该元素时禁用下拉刷新，可为 `null`） |
-| `ios.usageDescriptions` | Info.plist 权限文案，与 `permissions` 一一对应：microphone→`NSMicrophoneUsageDescription`、camera→`NSCameraUsageDescription`、photos→`NSPhotoLibraryAddUsageDescription`、location→`NSLocationWhenInUseUsageDescription`；缺的和多的都报错 |
+| `ios.usageDescriptions` | Info.plist 用途文案须与权限和已启用的插件一致。microphone 对应 `NSMicrophoneUsageDescription`，camera 对应 `NSCameraUsageDescription`，photos 对应 `NSPhotoLibraryAddUsageDescription`，location 对应 `NSLocationWhenInUseUsageDescription`。生物识别插件需要 `NSFaceIDUsageDescription`。缺少或多余的说明均报错 |
 | `environments.<名>.desktop` | 配置了 `desktop` 时必填，否则 `null`：`apiTarget`（本地站点转发的后端 https 源）、`publicOrigin`（对外链接用的公网站点地址：桌面页面跑在本地站点，自己的 origin 发出去没人打得开）、`buildEnv`（桌面网页版构建的环境变量） |
 | `desktop` | 不做桌面端时为 `null`。`appId`（mac Bundle ID / Windows AppUserModelID）、`version`（桌面安装包自己的版本线，与 `app.version` 分开）、`web.command` / `web.outDir`（同源网页版构建）、`apiPath`（同源 API 前缀）、`scheme`（深链 scheme，可 `null`）、`window`（`width` / `height` / `minWidth` / `minHeight`）、`resources`（含 1024×1024 的 `icon.png`）。mac 权限说明复用 `ios.usageDescriptions`，`mac.usageDescriptions` 补桌面专有的（如系统声音），`mac.localizedUsageDescriptions` 给各语言的弹窗文案（键是 `.lproj` 目录名，没有写 `{}`）。`extension`：业务扩展（`command` / `dir` / `asarUnpack`），没有写 `null`，见 [desktop-extension.md](desktop-extension.md)。开了 `hotUpdate` 能力组时 `hotUpdate` 必填：`latestPath`（相对 `apiPath` 的查询路径，返回 `{version,url}`）、`endpointPrefix`（本地端点前缀，如 `/__example`）、`apply`（`next-launch` 下次冷启动自动切换 / `prompt` 等页面启用）；没开写 `null` |
 | `miniprogram` | 仅 `webview` 引擎，可选：不用时省略或写 `null`（0.17.2 起可省略）；启用时 `{ appId, version, libVersion, entryPath, extension }`。独立小程序 AppID / 三段式版本 / 锁定基础库版本；`entryPath` 是受控站点下的路径（如 `/login`），不能是外部 URL。详见 [miniprogram.md](miniprogram.md) |

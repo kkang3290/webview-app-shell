@@ -7,8 +7,10 @@ apply plugin: 'org.jetbrains.kotlin.android'
 
 def shell = new JsonSlurper().parse(rootProject.file('appshell.json'))
 
+def spec = project.name == 'appshell-extension' ? shell.extension : shell.pluginModules.find { it.module == project.name }
+
 android {
-    namespace = "org.appshell.extension"
+    namespace = spec.namespace ?: "org.appshell.extension"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
         minSdkVersion rootProject.ext.minSdkVersion
@@ -32,6 +34,6 @@ dependencies {
     implementation project(':capacitor-android')
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.core:core:$androidxCoreVersion"
-    shell.extension.dependencies.each { implementation it }
+    spec.dependencies.each { implementation it }
     testImplementation "junit:junit:$junitVersion"
 }

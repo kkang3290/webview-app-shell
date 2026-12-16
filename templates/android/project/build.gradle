@@ -10,7 +10,7 @@ buildscript {
     def shell = new groovy.json.JsonSlurper().parse(file('appshell.json'))
     def huawei = shell.push?.huaweiServicesFile != null
     // Kotlin：屏幕共享模板与业务扩展模块用到时才引入插件
-    def kotlin = shell.kotlin || shell.extension != null
+    def kotlin = shell.kotlin || shell.extension != null || !shell.pluginModules.isEmpty()
     repositories {
         google()
         mavenCentral()

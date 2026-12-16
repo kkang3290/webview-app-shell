@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "bridgeVersion": 1,
+  "name": "LocalFiles",
+  "version": "1.2.0",
+  "permissions": [],
+  "methods": ["save", "read", "list", "remove", "stat", "rename", "preview"],
+  "platforms": {
+    "android": { "className": "org.appshell.kit.files.LocalFilesPlugin" },
+    "ios": { "className": "LocalFilesPlugin" },
+    "desktop": {}
+  }
+}

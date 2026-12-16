@@ -1,4 +1,5 @@
 // 桌面端（Electron）：模板 + 同源网页版构建 → .appshell/desktop，electron-builder 出 dmg / exe。
+import { startupProbe } from './diagnostics.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
@@ -6,6 +7,7 @@ import { createRequire } from 'node:module'
 import { buildWeb, sourceState } from './web.mjs'
 import { ascKeyFromEnv } from './ios.mjs'
 import { operationContext } from './context.mjs'
+import { runtimeInfo, pluginsFor, supportsGroup } from './plugins.mjs'
 import { IOS_USAGE_KEYS } from './config.mjs'
 import { TEMPLATES, fail, log, run, copyDir, workDir, outDir, artifactName, writeSha256 } from './util.mjs'
 
@@ -19,19 +21,21 @@ const require = createRequire(import.meta.url)
 export function macUsageDescriptions(config) {
   const out = {}
   for (const name of ['microphone', 'camera']) {
-    if (config.permissions.includes(name)) out[IOS_USAGE_KEYS[name]] = config.ios.usageDescriptions[IOS_USAGE_KEYS[name]]
+    if (config.ios && config.permissions.includes(name)) out[IOS_USAGE_KEYS[name]] = config.ios.usageDescriptions[IOS_USAGE_KEYS[name]]
   }
   // desktop.mac.usageDescriptions：桌面专有的说明（系统声音等），同名时以它为准
   return { ...out, ...config.desktop.mac.usageDescriptions }
 }
 
-export const DESKTOP_CAPABILITIES = ['recording', 'backgroundUpload', 'hotUpdate', 'windows', 'system', 'screenCapture']
-
 export function desktopShellJson(config, env, { debug }) {
   const desktop = config.desktop
+  const runtime = runtimeInfo(config, 'desktop', env)
   return {
     schemaVersion: 1,
     appName: config.app.name,
+    runtime,
+    startupPlugins: pluginsFor(config, 'desktop').filter(p => p.platforms.desktop.startup).map(p => p.name),
+    startupProbe: startupProbe(config.diagnostics),
     appId: desktop.appId,
     environment: env.name,
     apiPath: desktop.apiPath,
@@ -44,7 +48,7 @@ export function desktopShellJson(config, env, { debug }) {
     window: desktop.window,
     permissions: config.permissions,
     // 桌面端实现的能力组；wechat / push 尚未在桌面实现。
-    capabilities: config.capabilities.filter(name => DESKTOP_CAPABILITIES.includes(name)),
+    capabilities: runtime.capabilities,
     hotUpdate: config.capabilities.includes('hotUpdate') ? desktop.hotUpdate : null,
     debug,
   }
@@ -194,15 +198,24 @@ export function prebuildDesktop(config, env, { allowDirty, debug }) {
   if (!config.desktop) fail('appshell.config.json 没有配置 desktop')
   const resources = path.join(config.root, config.desktop.resources)
   checkResources(resources)
-  const unsupported = config.capabilities.filter(name => !DESKTOP_CAPABILITIES.includes(name))
+  const unsupported = config.capabilities.filter(name => !supportsGroup('desktop', name))
   if (unsupported.length) log(`桌面端尚未实现能力组 ${unsupported.join(', ')}，生成的包里不包含；Web 端须按插件存在与否降级`)
   const web = buildWeb(config, {
     platform: 'desktop', env, appId: config.desktop.appId, build: 0, allowDirty,
-    web: config.desktop.web, buildEnv: env.desktop.buildEnv,
+    web: config.desktop.web, buildEnv: env.desktop.buildEnv, appVersion: config.desktop.version,
   })
   const work = workDir(config, 'desktop')
   fs.rmSync(work, { recursive: true, force: true })
   copyDir(TEMPLATE, work)
+  const specs = pluginsFor(config, 'desktop')
+  for (const spec of specs) {
+    copyDir(path.join(spec.base, 'desktop'), path.join(work, 'lib', 'plugins', spec.name))
+  }
+  const preload = path.join(work, 'preload.js')
+  const shell = desktopShellJson(config, env, { debug })
+  fs.writeFileSync(preload, fs.readFileSync(preload, 'utf8')
+    .replace('/* appshell:diagnostics */ false', String(Boolean(config.diagnostics)))
+    .replace('/* appshell:plugins */ []', () => JSON.stringify(shell.runtime.plugins)))
   copyDir(web.dir, path.join(work, 'web'))
   if (config.desktop.extension) {
     buildExtension(config, env, work, { debug })
@@ -215,7 +228,7 @@ export function prebuildDesktop(config, env, { allowDirty, debug }) {
   fs.copyFileSync(path.join(resources, 'icon.png'), path.join(work, 'build', 'icon.png'))
   // 托盘图标（能力组 system）：主进程运行时读，所以要打进 app 包里
   fs.copyFileSync(path.join(resources, 'icon.png'), path.join(work, 'tray.png'))
-  fs.writeFileSync(path.join(work, 'appshell.json'), JSON.stringify(desktopShellJson(config, env, { debug }), null, 2) + '\n')
+  fs.writeFileSync(path.join(work, 'appshell.json'), JSON.stringify(shell, null, 2) + '\n')
   fs.writeFileSync(path.join(work, 'package.json'), JSON.stringify({
     name: config.desktop.appId.split('.').pop(),
     productName: config.app.name,

@@ -8,7 +8,7 @@
 // 1. 热更包必须比安装包里烘进去的那版新：装了更新的安装包后旧热更包立刻作废。
 // 2. 只接受同 appId、同环境、干净源码构建的包（包内 appshell-build.json），发错环境的包不会被装上。
 // 3. 两阶段确认：切包后 confirmed=false，页面入口调 notifyReady（或 POST <前缀>/web-bundle-ready）才算确认；
-//    连续两次冷启动没等到确认就回退内置产物。确认必须放在入口首次绘制后，不能放在登录后的页面里。
+//    连续启动未确认则回退最近确认的可用版本，最后回退内置产物。确认必须放在入口首次绘制后，不能放在登录后的页面里。
 
 const crypto = require('node:crypto')
 const fsp = require('node:fs/promises')
@@ -21,18 +21,9 @@ const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
 const REQUEST_TIMEOUT_MS = 30_000
 const MAX_BOOT_ATTEMPTS = 2
 
-/** 按 "." 分段比数值；任何一段不是纯数字就判 false——宁可不更新，不拿脏数据切包。 */
-function isNewerVersion(remote, local) {
-  const parse = v => (typeof v === 'string' && v !== '' && v.split('.').every(p => /^\d+$/.test(p)) ? v.split('.').map(Number) : null)
-  const a = parse(remote)
-  const b = parse(local)
-  if (!a || !b) return false
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const diff = (a[i] ?? 0) - (b[i] ?? 0)
-    if (diff !== 0) return diff > 0
-  }
-  return false
-}
+const { atomicWrite } = require('./store')
+const { isVersion, isNewerVersion, compatible } = require('./update-policy')
+const validRollout = n => n === undefined || (Number.isInteger(n) && n >= 0 && n <= 100)
 
 async function readManifest(dir) {
   try {
@@ -44,7 +35,7 @@ async function readManifest(dir) {
 }
 
 /** 目录能 serve（有 index.html），且清单与本应用、本环境一致、来自干净源码。 */
-async function checkBundle(dir, { appId, environment }) {
+async function checkBundle(dir, { appId, environment, shellVersion, bridgeVersion = 1, version }) {
   try {
     if (!(await fsp.stat(path.join(dir, 'index.html'))).isFile()) return '缺少 index.html'
   } catch {
@@ -52,6 +43,10 @@ async function checkBundle(dir, { appId, environment }) {
   }
   const manifest = await readManifest(dir)
   if (!manifest) return `缺少 ${MANIFEST_FILE}`
+  if (manifest.schemaVersion !== 1 || manifest.platform !== 'desktop' ||
+      !/^[0-9a-f]{40}$/i.test(manifest.sourceCommit ?? '')) return '清单来源不完整'
+  if (version && manifest.webVersion !== version) return '版本不符'
+  if (!compatible(manifest.compatibility, shellVersion, bridgeVersion)) return '外壳版本不兼容'
   if (manifest.appId !== appId) return `appId 不符（包里是 ${manifest.appId}）`
   if (manifest.environment !== environment) return `环境不符（包里是 ${manifest.environment}）`
   if (manifest.sourceDirty !== false) return '来自未提交的源码'
@@ -120,7 +115,9 @@ function parseLatest(body) {
   const version = field('version')
   const url = field('url')
   if (!version || !url || !/^\d+\.\d+\.\d+$/.test(version)) return null
-  return { version, url }
+  if (!validRollout(data.rollout)) return null
+  return { version, url, ...('rollout' in data ? { rollout: data.rollout } : {}),
+    ...('compatibility' in data ? { compatibility: data.compatibility } : {}) }
 }
 
 function fetchLatest({ apiTarget, apiPath, latestPath }) {
@@ -201,155 +198,199 @@ async function startWebBundleUpdater(options) {
   const bundlesDir = path.join(userDataDir, 'appshell-webbundles')
   const stateFile = path.join(bundlesDir, 'state.json')
   const baked = await readManifest(bakedRoot)
-  const bakedVersion = baked && /^\d+\.\d+\.\d+$/.test(baked.webVersion ?? '') ? baked.webVersion : null
-
-  let state = await readState(stateFile)
-  let webRoot = bakedRoot
-  let timer = null
-
-  const persist = async () => {
-    await fsp.mkdir(bundlesDir, { recursive: true })
-    await fsp.writeFile(stateFile, JSON.stringify(state, null, 2))
+  const bakedVersion = isVersion(baked?.webVersion) ? baked.webVersion : null
+  const shellVersion = options.shellVersion ?? baked?.app?.version
+  const bridgeVersion = options.bridgeVersion ?? 1
+  const contract = { appId, environment, shellVersion, bridgeVersion }
+  const original = await readState(stateFile)
+  const versions = values => Array.isArray(values) ? [...new Set(values.filter(isVersion))] : []
+  const bundle = version => ({ version, path: path.join(bundlesDir, version) })
+  // 旧版 state.json 保存了绝对路径。每次只用版本号重建目录。
+  let state = {
+    bucket: Number.isInteger(original.bucket) && original.bucket >= 0 && original.bucket < 100
+      ? original.bucket : crypto.randomInt(100),
+    bad: versions(original.bad).slice(-20),
+    history: versions(original.history).slice(0, 3),
+    active: isVersion(original.active?.version) ? bundle(original.active.version) : null,
+    installed: isVersion(original.installed?.version) ? bundle(original.installed.version) : null,
+    confirmed: original.confirmed === true,
+    attempts: Number.isInteger(original.attempts) ? original.attempts : 0,
   }
-  const resetToBaked = async (badVersion = null) => {
-    // installed 留着：它可能正是比内置产物更新、只是还没启用的包；
-    // 但如果回退的原因是这个包本身坏了，就记下来，不再自动启用、也不再下载同一版本。
-    const bad = new Set(state.bad ?? [])
-    if (badVersion) bad.add(badVersion)
-    const installed = state.installed && !bad.has(state.installed.version) ? state.installed : undefined
-    state = { installed, bad: [...bad] }
-    webRoot = bakedRoot
-    await persist()
-  }
-  const isBad = version => (state.bad ?? []).includes(version)
+  const persist = () => atomicWrite(stateFile, JSON.stringify(state, null, 2))
+  const current = () => state.active?.version ?? bakedVersion
+  const valid = async version => isNewerVersion(version, bakedVersion) && !state.bad.includes(version) &&
+    !(await checkBundle(bundle(version).path, { ...contract, version }))
   const pending = () => {
-    const installed = state.installed
-    if (!installed || isBad(installed.version)) return null
-    const current = state.active?.version ?? bakedVersion
-    if (current === null || !isNewerVersion(installed.version, current)) return null
-    return installed
+    const item = state.installed
+    return item && !state.bad.includes(item.version) && isNewerVersion(item.version, current()) ? item : null
   }
+  const history = () => ({
+    active: current(), baked: bakedVersion, pending: pending()?.version ?? null,
+    confirmed: !state.active || state.confirmed, history: [...state.history], blocked: [...state.bad],
+  })
   const prune = async () => {
-    const keep = new Set([state.active?.path, state.installed?.path].filter(Boolean).map(p => path.resolve(p)))
-    let entries = []
-    try {
-      entries = await fsp.readdir(bundlesDir)
-    } catch {
-      return
-    }
-    for (const entry of entries) {
-      if (entry === 'state.json') continue
-      const full = path.resolve(bundlesDir, entry)
-      if (!keep.has(full)) await fsp.rm(full, { recursive: true, force: true }).catch(() => {})
+    const keep = new Set([state.active?.version, state.installed?.version, ...state.history])
+    for (const name of await fsp.readdir(bundlesDir).catch(() => [])) {
+      if (isVersion(name) && !keep.has(name)) {
+        await fsp.rm(path.join(bundlesDir, name), { recursive: true, force: true }).catch(() => {})
+      }
     }
   }
 
-  const checkOnce = async () => {
-    const current = state.active?.version ?? bakedVersion
-    if (current === null) return 'no-baseline'
+  // 所有文件与状态变更串行提交。下载在队列之外，启动确认不必等待网络。
+  let tail = Promise.resolve()
+  function change(action) {
+    const task = tail.then(async () => {
+      const previous = state
+      state = structuredClone(previous)
+      try {
+        const result = await action()
+        await persist()
+        return result
+      } catch (error) {
+        state = previous
+        throw error
+      }
+    })
+    tail = task.catch(() => {})
+    return task
+  }
+
+  function activate(version, attempts) {
+    if (state.active && state.confirmed) state.history = [current(), ...state.history].slice(0, 3)
+    state.active = bundle(version)
+    state.installed = null
+    state.attempts = attempts
+    state.confirmed = false
+  }
+
+  async function restore(target) {
+    if (!state.active) throw new Error('当前已是内置版本')
+    const available = []
+    for (const version of state.history) if (await valid(version)) available.push(version)
+    const chosen = target === undefined ? available[0] ?? 'baked' : target
+    if (chosen !== 'baked' && !available.includes(chosen)) throw new Error('回滚目标不可用')
+    const index = chosen === 'baked' ? available.length : available.indexOf(chosen)
+    state.bad = versions([...state.bad, ...available.slice(0, index), current()]).slice(-20)
+    state.history = available.slice(index + 1)
+    state.active = chosen === 'baked' ? null : bundle(chosen)
+    state.confirmed = true
+    state.attempts = 0
+    state.installed = null
+    return { version: current() }
+  }
+
+  await fsp.mkdir(bundlesDir, { recursive: true })
+  state.history = state.history.filter(v => isNewerVersion(current(), v) && isNewerVersion(v, bakedVersion) && !state.bad.includes(v))
+  if (state.active && !isNewerVersion(current(), bakedVersion)) {
+    state.active = null
+    state.history = []
+  }
+  if (state.active && (!(await valid(current())) || (!state.confirmed && ++state.attempts >= MAX_BOOT_ATTEMPTS))) {
+    await restore()
+  } else {
+    if (!pending() || !(await valid(state.installed.version))) state.installed = null
+    if (options.apply === 'next-launch' && pending() && (!state.active || state.confirmed)) activate(pending().version, 1)
+  }
+  await persist()
+  await prune()
+
+  let timer, checking
+  async function checkOnce() {
+    if (!bakedVersion) return 'no-baseline'
+    const baseline = current()
     const latest = await getLatest()
-    if (!latest || !isNewerVersion(latest.version, current)) return 'up-to-date'
-    if (isBad(latest.version)) return 'known-bad'
-    if (state.installed?.version === latest.version) return 'already-installed'
-    const url = resolveBundleUrl(latest.url, options.apiTarget)
-    if (!url) {
-      log(`热更包地址不可用：${latest.url}`)
-      return 'bad-url'
+    if (!latest || !isNewerVersion(latest.version, baseline)) return 'up-to-date'
+    const { version } = latest
+    if (state.bad.includes(version)) return 'known-bad'
+    const denied = !compatible(latest.compatibility, shellVersion, bridgeVersion) ? 'incompatible'
+      : !validRollout(latest.rollout) || state.bucket >= (latest.rollout ?? 100) ? 'deferred' : null
+    if (denied) {
+      if (pending()?.version === version) await change(() => { state.installed = null })
+      return denied
     }
-    const expected = await fetchSha256(`${url}.sha256`, get)
+    if (pending()?.version === version && await valid(version)) return 'already-installed'
+    const url = resolveBundleUrl(latest.url, options.apiTarget)
+    if (!url) return 'bad-url'
+    const expected = await fetchSha256(url + '.sha256', get)
     if (!expected) return 'no-checksum'
     const archive = await get(url)
-    const actual = crypto.createHash('sha256').update(archive).digest('hex')
-    if (actual !== expected) {
-      log(`热更包 sha256 不匹配：期望 ${expected} 实际 ${actual}`)
-      return 'checksum-mismatch'
-    }
-    const dir = path.join(bundlesDir, latest.version)
-    await extractTarGz(archive, dir)
-    const problem = await checkBundle(dir, { appId, environment })
-    const manifest = problem ? null : await readManifest(dir)
-    if (problem || manifest.webVersion !== latest.version) {
-      log(`热更包 ${latest.version} 不可用：${problem ?? `清单版本是 ${manifest.webVersion}`}`)
-      await fsp.rm(dir, { recursive: true, force: true })
-      return 'rejected'
-    }
-    state.installed = { version: latest.version, path: dir }
-    await persist()
-    await prune()
-    log(`热更包 ${latest.version} 已就绪，等待启用`)
-    return 'installed'
-  }
-
-  // —— 自动启用：上次后台下载好的包，这次冷启动直接切过去（启动时不可能在录音）——
-  if (options.apply === 'next-launch') {
-    const ready = pending()
-    if (ready && !(await checkBundle(ready.path, { appId, environment }))) {
-      log(`自动启用热更包 ${ready.version}`)
-      state.active = ready
-      state.confirmed = false
-      state.attempts = 0
-      await persist()
+    if (crypto.createHash('sha256').update(archive).digest('hex') !== expected) return 'checksum-mismatch'
+    const staging = path.join(bundlesDir, version + '.tmp')
+    try {
+      await extractTarGz(archive, staging)
+      if (await checkBundle(staging, { ...contract, version })) return 'rejected'
+      return await change(async () => {
+        if (current() !== baseline || state.bad.includes(version)) return 'up-to-date'
+        const item = bundle(version)
+        await fsp.rm(item.path, { recursive: true, force: true })
+        await fsp.rename(staging, item.path)
+        state.installed = item
+        return 'installed'
+      })
+    } finally {
+      await fsp.rm(staging, { recursive: true, force: true }).catch(() => {})
+      await prune()
     }
   }
-
-  // —— 启动检查 ——
-  const active = state.active
-  if (active) {
-    const problem = await checkBundle(active.path, { appId, environment })
-    if (bakedVersion !== null && !isNewerVersion(active.version, bakedVersion)) {
-      log(`安装包已带 ${bakedVersion}，弃用热更包 ${active.version}`)
-      await resetToBaked()
-    } else if (problem) {
-      log(`热更包 ${active.version} 不可用（${problem}），回退内置产物`)
-      await resetToBaked(active.version)
-    } else if (!state.confirmed && (state.attempts ?? 0) + 1 >= MAX_BOOT_ATTEMPTS) {
-      log(`热更包 ${active.version} 连续启动未确认，回退内置产物`)
-      await resetToBaked(active.version)
-    } else {
-      if (!state.confirmed) {
-        state.attempts = (state.attempts ?? 0) + 1
-        await persist()
-      }
-      webRoot = active.path
-    }
+  function checkNow() {
+    checking ??= checkOnce().finally(() => { checking = null })
+    return checking
   }
-
-  if (bakedVersion === null) {
-    log(`内置产物没有 ${MANIFEST_FILE} 的 webVersion，不启用热更新`)
-  } else if (options.poll !== false) {
-    void checkOnce().catch(error => log(`检查热更新失败：${error.message}`))
-    timer = setInterval(() => void checkOnce().catch(error => log(`检查热更新失败：${error.message}`)), CHECK_INTERVAL_MS)
+  if (bakedVersion && options.poll !== false) {
+    const poll = () => void checkNow().catch(error => log(`检查热更新失败：${error.message}`))
+    poll()
+    timer = setInterval(poll, CHECK_INTERVAL_MS)
     timer.unref()
   }
 
   return {
-    currentWebRoot: () => webRoot,
+    currentWebRoot: () => state.active?.path ?? bakedRoot,
     bakedVersion: () => bakedVersion,
-    activeVersion: () => state.active?.version ?? bakedVersion,
-    pending,
-    checkNow: checkOnce,
-    apply: async () => {
-      const installed = pending()
-      if (!installed) return false
-      if (await checkBundle(installed.path, { appId, environment })) return false
-      state.active = installed
-      state.confirmed = false
-      state.attempts = 0
-      await persist()
-      webRoot = installed.path
+    activeVersion: current, pending, history, checkNow,
+    apply: version => change(async () => {
+      const item = pending()
+      if (!item || (version !== undefined && version !== item.version) || !(await valid(item.version))) return false
+      activate(item.version, 0)
       return true
-    },
-    confirmReady: async () => {
+    }),
+    rollback: version => change(() => restore(version)),
+    confirmReady: () => change(() => {
       if (!state.active || state.confirmed) return
       state.confirmed = true
       state.attempts = 0
-      await persist()
-    },
-    stop: () => {
-      if (timer) clearInterval(timer)
-      timer = null
-    },
+    }),
+    stop: () => clearInterval(timer),
   }
 }
 
-module.exports = { startWebBundleUpdater, isNewerVersion, extractTarGz, parseLatest, resolveBundleUrl, checkBundle, MANIFEST_FILE }
+function registerBundleHandlers({ guard, config, bundles, mainWindow }) {
+  const register = (method, handle) => guard.handle('appshell:webbundle:' + method, async (data, { windowId }) => {
+    if (windowId !== 'main') throw new Error('webbundle requires main window')
+    return handle(data)
+  })
+  const reload = () => {
+    const win = mainWindow()
+    setImmediate(() => { if (win && !win.isDestroyed()) win.webContents.reload() })
+  }
+  register('info', () => ({
+    shellVersion: config.appVersion, bundleVersion: bundles.activeVersion(), webVersion: bundles.activeVersion(),
+    bakedVersion: bundles.bakedVersion(), apply: config.hotUpdate.apply,
+  }))
+  register('pending', () => ({ pending: bundles.pending() }))
+  register('history', bundles.history)
+  register('check', async () => ({ status: await bundles.checkNow() }))
+  register('activate', async ({ version }) => {
+    const ok = await bundles.apply(version)
+    if (ok) reload()
+    return { ok }
+  })
+  register('rollback', async ({ version }) => {
+    const result = await bundles.rollback(version)
+    reload()
+    return result
+  })
+  register('notifyReady', bundles.confirmReady)
+}
+
+module.exports = { registerBundleHandlers, startWebBundleUpdater, isNewerVersion, extractTarGz, parseLatest, resolveBundleUrl, checkBundle, MANIFEST_FILE }

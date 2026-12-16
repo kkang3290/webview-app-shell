@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "bridgeVersion": 1,
+  "name": "ShellDialogs",
+  "version": "1.0.0",
+  "permissions": [],
+  "methods": ["alert", "confirm", "choose"],
+  "platforms": {
+    "android": { "className": "org.appshell.kit.dialogs.ShellDialogsPlugin" },
+    "ios": { "className": "ShellDialogsPlugin" },
+    "desktop": {}
+  }
+}

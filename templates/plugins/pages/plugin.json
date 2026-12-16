@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "bridgeVersion": 1,
+  "name": "ShellPages",
+  "version": "1.0.0",
+  "permissions": [],
+  "methods": ["open"],
+  "platforms": {
+    "android": { "className": "org.appshell.kit.pages.ShellPagesPlugin" },
+    "ios": { "className": "ShellPagesPlugin" },
+    "desktop": {}
+  }
+}

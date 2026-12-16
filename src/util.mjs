@@ -32,13 +32,22 @@ export function run(command, args, { cwd, env = process.env, capture = false } =
 }
 
 export function sha256File(file) {
-  return createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+  const hash = createHash('sha256')
+  const chunk = Buffer.allocUnsafe(64 * 1024)
+  const fd = fs.openSync(file, 'r')
+  try {
+    let size
+    while ((size = fs.readSync(fd, chunk)) > 0) hash.update(chunk.subarray(0, size))
+    return hash.digest('hex')
+  } finally {
+    fs.closeSync(fd)
+  }
 }
 
 export function writeSha256(file) {
-  const line = `${sha256File(file)}  ${path.basename(file)}\n`
-  fs.writeFileSync(`${file}.sha256`, line)
-  return line.slice(0, 64)
+  const digest = sha256File(file)
+  fs.writeFileSync(`${file}.sha256`, `${digest}  ${path.basename(file)}\n`)
+  return digest
 }
 
 export function copyDir(source, destination) {

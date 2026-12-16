@@ -146,8 +146,11 @@ dependencies {
         // RTMPS 推流与 H.264 编码（JitPack）；采集服务与租约循环用协程
         implementation 'com.github.pedroSG94.RootEncoder:library:2.8.1'
         implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
+    }
+    if (capabilities.contains('screenCapture') || capabilities.contains('hotUpdate')) {
         testImplementation 'org.json:json:20250517'
     }
+    shell.pluginModules.each { spec -> implementation project(":${spec.module}") }
     if (shell.extension) {
         implementation project(":${shell.extension.module}")
     }

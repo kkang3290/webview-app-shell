@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "bridgeVersion": 1,
+  "name": "ShellClipboard",
+  "version": "1.0.0",
+  "permissions": [],
+  "methods": [
+    "readText",
+    "writeText"
+  ],
+  "platforms": {
+    "android": {
+      "className": "org.appshell.kit.clipboard.ShellClipboardPlugin"
+    },
+    "ios": {
+      "className": "ShellClipboardPlugin"
+    },
+    "desktop": {}
+  }
+}

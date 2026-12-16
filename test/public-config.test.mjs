@@ -64,3 +64,28 @@ test('Apollo publishing never falls back to local token environment variables', 
     assert.throws(() => ctx.artifactToken({ tokenEnv: 'APPSHELL_TEST_TOKEN' }), /_credentials/)
   } finally { delete process.env.APPSHELL_TEST_TOKEN }
 })
+
+test('single-platform projects validate just their own target and push provider', () => {
+  const raw = structuredClone(fixture)
+  delete raw.android
+  raw.capabilities.push('push')
+  raw.permissions.push('notifications')
+  raw.push = { ios: { provider: 'apns', environment: 'development' } }
+  const ios = parseConfig(raw, '/example')
+  assert.equal(ios.android, null)
+  assert.equal(ios.push.ios.provider, 'apns')
+  raw.ios.version = 'malformed'
+  assert.throws(() => parseConfig(raw, '/example'), /ios.version/)
+  const android = structuredClone(fixture)
+  delete android.ios
+  assert.equal(parseConfig(android, '/example').ios, null)
+  delete android.android
+  assert.throws(() => parseConfig(android, '/example'), /平台/)
+})
+
+test('malformed capability declarations are diagnosed before dependent environment settings', () => {
+  const raw = structuredClone(fixture)
+  raw.capabilities = null
+  raw.environments.test.backgroundJobs = { news: 'https://example.org/news' }
+  assert.throws(() => parseConfig(raw, '/example'), /capabilities.*数组/)
+})

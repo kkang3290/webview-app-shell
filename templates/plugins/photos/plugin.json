@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "bridgeVersion": 1,
+  "name": "ShellPhotos",
+  "version": "1.0.0",
+  "permissions": [],
+  "methods": [
+    "pick"
+  ],
+  "platforms": {
+    "android": {
+      "className": "org.appshell.kit.photos.ShellPhotosPlugin"
+    },
+    "ios": {
+      "className": "ShellPhotosPlugin"
+    },
+    "desktop": {}
+  }
+}

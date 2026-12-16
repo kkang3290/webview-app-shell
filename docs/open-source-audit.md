@@ -90,7 +90,7 @@
 3. **包/仓库身份**：没有指定公开仓库地址与维护者安全联系方式；包名改为中性名称并不证明 npm 名称可注册。正式发布前补 repository、bugs、安全渠道和版本策略。
 4. **迁移兼容性**：Android namespace、权限 preferences 名、CSS 变量和 npm 导入路径变化会影响旧应用、扩展和固定快捷方式。已有应用必须显式迁移，不能当作无行为变化的更新。
 5. **配置体验**：当前配置仍要求完整 Android/iOS 段，即使只做其他目标；基础示例不附图标或可运行 Web 工程。已有 README 明确这一点，但这还不是完整的“一条命令入门”。
-6. **API/文档不完全对齐**：iOS 已有热更新运行时，但 CLI 仍拒绝独立 iOS WebBundle 通道；文档说明了共用 Android 包的限制。桌面 `listScreenSources` 类型缺少实现已支持的 `includeOwnWindows` 参数，可在后续 API 修订补齐。
+6. **API 和文档对齐进展**。后续版本已增加[独立 iOS WebBundle 通道](hot-update.md)，仍支持复用 Android ZIP。桌面 `listScreenSources` 类型尚可补齐 `includeOwnWindows` 参数。
 7. **隐私与保留策略**：录音、上传记录和屏幕回放包含敏感数据，部分存储会保留签名 URL/请求头用于重试。业务需制定删除/过期/退出账号处理策略，并评估本地存储保护；不能仅依靠“位于 app 目录”视为加密。
 
 ## 建议下一步

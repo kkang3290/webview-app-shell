@@ -25,7 +25,7 @@ export async function verifyApollo(positionals, values, { fetchImpl, env = proce
   const ask = (appId, namespace, secret) => requestNamespace({ endpoint, appId, cluster: source.cluster, namespace, secret, fetchImpl })
   const build = await ask(source.appId, source.namespace, keyring[source.appId])
   if (build.status !== 200) throw new AppShellError(`用正确的 AccessKey 读取 ${source.appId}/${source.namespace} 失败（HTTP ${build.status}）`)
-  const { credentialRefs } = assembleBuildConfig(build.configurations, source.appId)
+  const { credentialRefs } = assembleBuildConfig(build.configurations)
   const targets = [...new Map([{ appId: source.appId, namespace: source.namespace },
     ...Object.values(credentialRefs).map(ref => ({ appId: ref.appId, namespace: ref.namespace }))]
     .map(ref => [`${ref.appId}/${ref.namespace}`, ref])).values()]

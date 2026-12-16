@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "bridgeVersion": 1,
+  "name": "ShellShare",
+  "version": "1.0.0",
+  "permissions": [],
+  "methods": [
+    "open"
+  ],
+  "platforms": {
+    "android": {
+      "className": "org.appshell.kit.share.ShellSharePlugin"
+    },
+    "ios": {
+      "className": "ShellSharePlugin"
+    }
+  }
+}

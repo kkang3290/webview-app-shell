@@ -6,6 +6,8 @@
 
 ## Windows
 
+使用 `shell.windows.self()` 获取当前窗口标识。需要带超时和关闭处理的双向请求时，使用 [shell.channels](platform.md#窗口通信)。
+
 辅助窗口只能加载同一本地站点的路由，共享登录态和插件白名单。
 
 ```ts

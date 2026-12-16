@@ -4,13 +4,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 
-import { CAPABILITIES, webVersion } from './config.mjs'
+import { webVersion } from './config.mjs'
 import { buildWeb, digestDirectory, listFiles, MANIFEST_FILE } from './web.mjs'
 import { HARMONY_BOOTSTRAP } from '../web/harmony.js'
 import { TEMPLATES, artifactName, copyDir, fail, log, outDir, run, sha256File, writeSha256, workDir } from './util.mjs'
 import { operationContext } from './context.mjs'
 
-export const HARMONY_CAPABILITIES = ['recording']
 const TOOLCHAIN_KEYS = ['nodeHome', 'sdkHome', 'hvigorw', 'javaHome', 'hapSignTool']
 const SIGNING_KEYS = ['storeFile', 'storePassword', 'keyAlias', 'keyPassword', 'profile', 'certpath', 'signAlg']
 const SIGN_ALGS = ['SHA256withECDSA', 'SHA384withECDSA', 'SHA256withRSA', 'SHA384withRSA']
@@ -357,5 +356,3 @@ export function doctorHarmony(config) {
   checks.push(['unzip（校验 HAP）', spawnSync('unzip', ['-v'], { stdio: 'ignore' }).status === 0])
   return checks
 }
-
-export const HARMONY_UNSUPPORTED = CAPABILITIES.filter(c => !HARMONY_CAPABILITIES.includes(c))

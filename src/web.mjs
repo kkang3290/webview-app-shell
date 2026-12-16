@@ -29,7 +29,7 @@ export function sourceState(root) {
  * 构建 Web，返回 { dir, manifest }。dir 是产物目录，清单已写入其中。
  * 手机端用 config.web 与环境的 buildEnv；桌面端传 web / buildEnv 覆盖（同源网页版构建）。
  */
-export function buildWeb(config, { platform, env, appId, build, allowDirty, web = config.web, buildEnv = env.buildEnv, appVersion = config.app.version }) {
+export function buildWeb(config, { platform, env, appId, build, allowDirty, web = config.web, buildEnv = env.buildEnv, appVersion = config.app.version, compatibility }) {
   const before = sourceState(config.root)
   if (before.dirty && !allowDirty) {
     fail('Web 工作区有未提交改动。先提交再打包；调试包可加 --allow-dirty（清单会记为 dirty，热更新契约会拒收）')
@@ -59,6 +59,7 @@ export function buildWeb(config, { platform, env, appId, build, allowDirty, web 
     environment: env.name,
     webVersion: webVersion(config),
     app: { version: appVersion, build },
+    ...(compatibility ? { compatibility } : {}),
     sourceCommit: after.commit,
     sourceDirty: after.dirty,
     // Apollo 模式：公开配置来源（appId / namespace / releaseKey / 配置摘要），不含任何凭据信息

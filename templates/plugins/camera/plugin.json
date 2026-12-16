@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "bridgeVersion": 1,
+  "name": "ShellCamera",
+  "version": "1.0.0",
+  "permissions": [
+    "camera"
+  ],
+  "methods": [
+    "takePhoto"
+  ],
+  "platforms": {
+    "android": {
+      "className": "org.appshell.kit.camera.ShellCameraPlugin"
+    },
+    "ios": {
+      "className": "ShellCameraPlugin"
+    }
+  }
+}

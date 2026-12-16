@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>App Shell Runtime</title>
+<style>
+  body { font: 16px/1.6 system-ui; margin: auto; max-width: 42rem; padding: max(1rem, var(--appshell-native-safe-top, 0px)) 1rem 2rem; color: #182c44 }
+  h1 { font-size: 1.5rem; margin: .5rem 0 1rem }
+  h2 { font-size: 1.1rem; margin: 0 0 .75rem }
+  button { font: inherit; border: 0; padding: .6rem 1rem; border-radius: .5rem; background: #1649b1; color: white }
+  button { margin-bottom: .5rem; cursor: pointer }
+  button:disabled { opacity: .55; cursor: wait }
+  button.secondary { background: #e6edfa; color: #164491 }
+  section { border-bottom: 1px solid #d8e0ed; margin-bottom: 1rem; padding-bottom: 1rem }
+  label { display: block; margin-top: .5rem; font-weight: 500 }
+  input { font: inherit; width: 100%; padding: .55rem .75rem; box-sizing: border-box; margin: .25rem 0 .75rem; border: 1px solid #a7b5cb; border-radius: .5rem }
+  output { display: block; overflow-wrap: anywhere; color: #435777; margin-top: .5rem }
+  img { display: block; max-width: 100%; max-height: 14rem; border-radius: .5rem; margin: .5rem 0 }
+  header, .file-row { display: flex; gap: .6rem; align-items: center; justify-content: space-between }
+  #connection { border-radius: 1rem; background: #e6edfa; color: #164491; padding: .2rem .7rem; font-size: .87rem }
+  #connection.offline { background: #fff0d5; color: #834300 }
+  .file-row { flex-wrap: wrap; padding: .7rem 0; border-bottom: 1px solid #d8e0ed }
+  .file-row span { flex: 1; min-width: 8rem; overflow-wrap: anywhere }
+  .file-row button { margin: 0; padding: .5rem .75rem }
+  .danger { color: #942a26; background: #fff1ef }
+  .selectors { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 1rem; margin-bottom: 1.25rem }
+  .account-heading { display: flex; align-items: center; gap: .5rem; justify-content: space-between; flex-wrap: wrap }
+  .account-heading h2 { margin: 0 }
+  .account-heading button { margin: 0; padding: .45rem .75rem }
+  #account small, #account-summary { display: block; margin-top: .55rem; font-size: .9rem }
+  #account-summary { font-variant-numeric: tabular-nums }
+  #account button:disabled { cursor: default }
+  #messages { list-style: none; padding: 0; margin: 0 }
+  #messages li { display: flex; align-items: center; gap: .65rem; padding: .65rem 0; border-top: 1px solid #a7b5cb66 }
+  #messages li > span { flex: 1; overflow-wrap: anywhere; white-space: pre-wrap }
+  #messages button { padding: .35rem .6rem; margin: 0; font-size: .9rem }
+  #messages li[data-unread="true"]::before { content: ""; width: .55rem; height: .55rem; border-radius: 50%; background: #4986ff }
+  #account-status:empty { display: none }
+  #services output:empty { display: none }
+  #services output { margin: .3rem 0 .9rem }
+  #workflows { scroll-margin-top: 1rem }
+  #platform { scroll-margin-top: 1rem }
+  #platform p { margin: .25rem 0 .8rem; font-size: .92rem }
+  #platform output { margin: .15rem 0 0; font-size: .92rem; font-variant-numeric: tabular-nums }
+  #platform output:empty { display: none }
+  #workflows small { display: block; margin-bottom: .75rem; line-height: 1.55 }
+  #workflows output { font-size: .92rem; margin-top: .1rem; font-variant-numeric: tabular-nums }
+  #workflows output:empty { display: none }
+  #workflows progress { accent-color: #2367cb; height: .65rem; margin: .5rem 0 .8rem }
+  #upload-file::file-selector-button { font: inherit; color: #164491; background: #e6edfa; border: 0; border-radius: .3rem; padding: .2rem .55rem; margin-right: .6rem }
+  #metrics { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem 1.5rem; font-variant-numeric: tabular-nums }
+  #metrics dt { font-size: .9rem; opacity: .85 }
+  #metrics dd { margin: 0; font-weight: 600; font-size: 1.15rem }
+  select { width: 100%; border: 1px solid #a7b5cb; font: inherit; border-radius: .5rem; padding: .55rem; margin-top: .25rem }
+  .task { padding: .75rem 0; overflow-wrap: anywhere }
+  .task button { margin-right: .5rem }
+  progress { display: block; width: 100%; margin: .5rem 0 }
+  html[data-theme=dark] { background: #111827 }
+  [data-theme=dark] body { color: #e5edff }
+  [data-theme=dark] output { color: #bcc9e0 }
+  [data-theme=dark] pre, [data-theme=dark] input, [data-theme=dark] select { background: #1e2a40; color: inherit }
+  [data-theme=dark] button.secondary { background: #293e61; color: #dfebff }
+  [data-theme=dark] section, [data-theme=dark] .file-row { border-color: #40506a }
+  [hidden] { display: none }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f2f6fa; padding: 1rem }
+</style>
+<header>
+  <h1>外壳运行时</h1>
+  <span id="connection" role="status">检测网络中</span>
+</header>
+<main id="home">
+<div class="selectors">
+  <label>外观<select id="theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
+  <label>语言<select id="locale"><option value="system">跟随系统</option><option value="zh">简体中文</option><option value="en">English</option></select></label>
+</div>
+<section id="account" hidden>
+  <div class="account-heading">
+    <h2>消息中心</h2>
+    <button id="account-toggle" class="secondary">登录体验账号</button>
+  </div>
+  <small id="demo-description"></small>
+  <div id="account-panel" hidden>
+    <label>留言<input id="draft" type="text" maxlength="280" autocomplete="off"></label>
+    <button id="queue-note">保存到待同步</button>
+    <button id="sync-now" class="secondary">立即同步</button>
+    <div class="account-heading">
+      <span id="account-summary" role="status"></span>
+      <button id="read-all" class="secondary">全部已读</button>
+    </div>
+    <ul id="messages"></ul>
+  </div>
+  <output id="account-status" aria-live="polite"></output>
+</section>
+<section id="tools" hidden>
+  <button id="open-files" hidden>文件管理</button>
+  <button id="forward" class="secondary" hidden>前进</button>
+  <div id="webpage" hidden>
+    <label>网页地址<input id="address" type="url" value="https://example.org/" autocapitalize="off"></label>
+    <button id="browse" class="secondary">应用内打开</button>
+  </div>
+  <output id="tool-status"></output>
+</section>
+<section id="kit" hidden>
+  <h2>设备功能</h2>
+  <button data-action="camera.takePhoto">拍照</button>
+  <button data-action="photos.pick">选图</button>
+  <button data-action="scanner.scan">扫码</button>
+  <button data-action="location.getCurrentPosition">定位一次</button>
+  <button data-action="biometrics.authenticate">生物识别</button>
+  <img hidden alt="已选图片" id="preview">
+  <label id="editor">操作文本<input id="text" value="来自 App Shell 的问候"></label>
+  <button data-action="clipboard.writeText" class="secondary">复制文本</button>
+  <button data-action="clipboard.readText" class="secondary">粘贴文本</button>
+  <button data-action="share.open" class="secondary">分享文本</button>
+  <button data-action="share.open" id="share-image" class="secondary" hidden>分享图片</button>
+  <output id="result" aria-live="polite">点击按钮后才会调用对应功能。</output>
+</section>
+<section id="services" hidden>
+  <h2>应用服务</h2>
+  <button class="secondary" id="secure-check" hidden>测试安全存储</button>
+  <button class="secondary" id="flags-refresh" hidden>刷新配置</button>
+  <output id="flags-status"></output>
+  <button id="monitor-toggle">开启页面监控</button>
+  <button id="monitor-report" class="secondary">查看性能统计</button>
+  <dl id="metrics" hidden></dl>
+  <output id="services-status" aria-live="polite"></output>
+</section>
+<div id="platform" hidden>
+  <section id="access-panel" hidden>
+    <h2>应用权限</h2>
+    <p id="access-note"></p>
+    <button id="access-view">查看权限</button>
+    <button id="access-settings" class="secondary" hidden>系统设置</button>
+    <output id="access-status" aria-live="polite"></output>
+  </section>
+  <section id="jobs-panel" hidden>
+    <h2>后台调度</h2>
+    <p id="jobs-note"></p>
+    <button id="jobs-start">安排任务</button>
+    <button id="jobs-check" class="secondary">查询进度</button>
+    <button id="jobs-cancel" class="secondary" hidden>取消任务</button>
+    <output id="jobs-status" aria-live="polite"></output>
+  </section>
+  <section id="windows-panel" hidden>
+    <h2>窗口通信</h2>
+    <button id="panel-open">打开辅助窗口</button>
+    <button id="panel-send" class="secondary" disabled>发送消息</button>
+    <output id="panel-status" aria-live="polite"></output>
+  </section>
+</div>
+<div id="workflows" hidden>
+  <section id="checkout" hidden>
+    <h2>模拟支付</h2>
+    <small id="pay-note"></small>
+    <button id="demo-pay">核对示例订单</button>
+    <button id="scan-pay" class="secondary" hidden>扫演示码</button>
+    <output id="pay-status" aria-live="polite"></output>
+  </section>
+  <section id="foreground" hidden>
+    <div class="account-heading">
+      <h2>前台任务</h2>
+      <button id="task-toggle" class="secondary">设置间隔</button>
+    </div>
+    <output id="task-status"></output>
+  </section>
+  <section id="transfer" hidden>
+    <h2>断点续传</h2>
+    <small id="upload-note"></small>
+    <label>上传会话地址<input id="upload-url" type="url" placeholder="https://" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+    <label>上传文件<input id="upload-file" type="file"></label>
+    <progress id="upload-meter" max="1" value="0" aria-labelledby="upload-status" hidden></progress>
+    <button id="upload-start" disabled>开始上传</button>
+    <button id="upload-pause" class="secondary" hidden>暂停</button>
+    <button id="upload-remove" class="secondary" hidden>移除记录</button>
+    <output id="upload-status" aria-live="polite"></output>
+  </section>
+</div>
+<h2>运行信息</h2>
+<button id="check-version" hidden>检查应用升级</button>
+<button id="open-update" hidden>前往升级</button>
+<output id="version-result" aria-live="polite"></output>
+<button type="button" id="inspect">重新检测</button>
+<button type="button" id="report" class="secondary" hidden>查看启动诊断</button>
+<button type="button" id="updates" class="secondary" hidden>查看版本历史</button>
+<button type="button" id="rollback" class="secondary" hidden>回滚版本</button>
+<pre aria-live="polite">正在读取应用信息…</pre>
+</main>
+<main id="file-page" hidden>
+  <button id="go-back" class="secondary">返回</button>
+  <section>
+    <h2>下载到应用私有目录</h2>
+    <label>文件地址<input type="url" id="file-url" placeholder="支持跨域读取的 HTTPS 地址" autocapitalize="off"></label>
+    <label>保存为<input id="filename" value="example.txt" autocapitalize="off" maxlength="128"></label>
+    <button id="download">前台下载</button>
+    <button id="background" hidden>后台下载</button>
+    <button id="cancel" class="secondary" hidden>取消下载</button>
+    <button id="local" class="secondary">创建本地示例</button>
+    <output id="file-status" aria-live="polite">前台下载上限 10 MiB。大文件请使用后台下载。</output>
+  </section>
+  <section id="queue" hidden><h2>后台任务</h2><div id="tasks"></div></section>
+  <h2>已保存的文件</h2>
+  <div id="saved"></div>
+</main>
+<script type="module">
+  import { shell, t } from './ui.js'
+  const output = document.querySelector('pre')
+  async function inspect() {
+    try {
+      const info = await shell.ready()
+      document.querySelector('#report').hidden = !shell.supports('diagnostics.exportReport')
+      document.querySelector('#updates').hidden = !shell.supports('hotUpdate.history')
+      const device = await shell.device.getInfo()
+      const network = await shell.network.getStatus()
+      const echo = shell.supports('Echo.echo') ? await shell.call('Echo.echo', { text: '你好' }) : null
+      const files = shell.supports('files.list') ? await shell.files.list() : []
+      const count = (await shell.storage.get('runs') ?? 0) + 1
+      await shell.storage.set('runs', count)
+      output.textContent = JSON.stringify({ info, device, network, echo, files, count }, null, 2)
+      if (shell.supports('hotUpdate.history')) {
+        const current = await shell.hotUpdate.history()
+        if (!current.confirmed) {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          await shell.hotUpdate.notifyReady()
+        }
+      }
+    } catch (error) { output.textContent = error.message }
+  }
+  document.querySelector('#updates').onclick = async () => {
+    try {
+      const state = await shell.hotUpdate.history()
+      output.textContent = JSON.stringify(state, null, 2)
+      const rollback = document.querySelector('#rollback')
+      rollback.hidden = state.active === state.baked || !shell.supports('hotUpdate.rollback')
+      rollback.onclick = async () => {
+        const target = state.history[0] ?? 'baked'
+        if (!confirm(t('回到 {version} 并重新加载页面？', { version: state.history[0] ?? state.baked }))) return
+        try { await shell.hotUpdate.rollback({ version: target }) }
+        catch (error) { output.textContent = error.message }
+      }
+    } catch (error) { output.textContent = error.message }
+  }
+  document.querySelector('#report').onclick = async () => {
+    try {
+      const json = await shell.diagnostics.exportReport()
+      output.textContent = await json.text()
+    } catch (error) { output.textContent = error.message }
+  }
+  document.querySelector('#inspect').onclick = inspect
+  inspect()
+</script>
+<script type="module" src="./kit.js"></script>
+<script type="module" src="./workspace.js"></script>
+<script type="module" src="./account.js"></script>
+<script type="module" src="./services.js"></script>
+<script type="module" src="./workflows.js"></script>
+<script type="module" src="./platform.js"></script>
+</html>

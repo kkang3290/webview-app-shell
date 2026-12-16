@@ -1,8 +1,10 @@
 // iOS：Capacitor 官方 CocoaPods 模板（cap add ios）+ 外壳 Swift 源码 + 业务图标 → .appshell/ios。
+import { startupProbe } from './diagnostics.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 
 import { buildWeb, MANIFEST_FILE } from './web.mjs'
+import { pluginsFor, runtimeInfo, supportsGroup } from './plugins.mjs'
 import { operationContext } from './context.mjs'
 import {
   TEMPLATES, fail, log, run, copyDir, linkCapacitor, cap, workDir, outDir, artifactName, writeSha256, xcodeprojRuby,
@@ -13,11 +15,12 @@ const TEMPLATE = path.join(TEMPLATES, 'ios')
 const SOURCES = {
   core: ['ShellHostViewController.swift', 'ShellWebViewController.swift', 'ShellPageRefreshController.swift',
     'ShellBinaryUploadHTTP.swift', 'StatusBarThemePlugin.swift', 'ShellProbe.swift', 'PermissionsPlugin.swift',
-    'AppDelegate.swift', 'AppShellLinks.swift'],
+    'AppDelegate.swift', 'AppShellLinks.swift', 'ShellRuntimePlugin.swift', 'ShellDiagnosticsPlugin.swift'],
   backgroundUpload: ['BackgroundUploadPlugin.swift', 'BackgroundUploadManager.swift'],
+  backgroundJobs: ['BackgroundJobsPlugin.swift'],
   push: ['PushManager.swift', 'PushPlugin.swift'],
   recording: ['ShellMicrophonePlugin.swift', 'SimulatorMicrophonePlugin.swift', 'NativeRecorderPlugin.swift'],
-  hotUpdate: ['WebBundleUpdaterPlugin.swift', 'WebBundleStore.swift', 'ShellZip.swift'],
+  hotUpdate: ['BundleState.swift', 'WebBundleUpdaterPlugin.swift', 'WebBundleStore.swift', 'ShellZip.swift'],
   screenCapture: ['ScreenCapturePlugin.swift', 'ScreenLease.swift', 'ScreenReplay.swift', 'AppShellScreenConfig.swift'],
 }
 // 广播上传扩展（screenCapture）的源码：扩展专有的 + 与 App 共用的租约 / 回放 + 生成的配置
@@ -44,8 +47,6 @@ enum AppShellScreenConfig {
 `
 }
 const RESOURCES = { recording: ['SimulatorMicrophone.js'] }
-// 只有 Android 实现的能力组：iOS 上 Web 侧必须按插件是否存在做降级。
-const IOS_UNSUPPORTED = ['wechat']
 
 const PERMISSION_SOURCES = {
   microphone: 'MicrophonePermission.swift',
@@ -55,15 +56,27 @@ const PERMISSION_SOURCES = {
   location: 'LocationPermission.swift',
 }
 
-export function iosLayout(capabilities, permissions = [], extensionSources = []) {
+export function iosLayout(capabilities, permissions = [], extensionSources = [], config = {}) {
   const groups = ['core', ...capabilities.filter(name => SOURCES[name])]
+  const permissionSources = permissions.map(name => PERMISSION_SOURCES[name])
+  const plugins = pluginsFor(config, 'ios')
+  const pluginFiles = plugins.flatMap(spec => {
+    const dir = path.join(spec.base, 'ios')
+    return fs.readdirSync(dir).filter(file => file.endsWith('.swift')).sort().map(file => ({ dir, file }))
+  })
+  const sources = [...groups.flatMap(name => SOURCES[name]), ...permissionSources,
+    'AppShellConfig.swift', 'AppShellPlugins.swift', 'AppShellPermissions.swift',
+    ...extensionSources, ...pluginFiles.map(item => item.file)]
+  const seen = new Set(['scenedelegate.swift']) // Capacitor 模板自带，生成时替换源码
+  for (const name of sources) {
+    if (seen.has(name.toLowerCase())) fail(`iOS 源码同名：${name}`)
+    seen.add(name.toLowerCase())
+  }
   return {
-    groups,
-    permissionSources: permissions.map(name => PERMISSION_SOURCES[name]),
-    sources: [...groups.flatMap(name => SOURCES[name]), ...permissions.map(name => PERMISSION_SOURCES[name]),
-      'AppShellConfig.swift', 'AppShellPlugins.swift', 'AppShellPermissions.swift', ...extensionSources],
+    backgroundSessions: plugins.filter(spec => spec.platforms.ios.backgroundSession).map(spec => spec.platforms.ios.className),
+    groups, permissionSources, sources, pluginFiles, pluginClasses: plugins.map(spec => spec.platforms.ios.className),
     resources: groups.flatMap(name => RESOURCES[name] ?? []),
-    unsupported: capabilities.filter(name => IOS_UNSUPPORTED.includes(name)),
+    unsupported: capabilities.filter(name => !supportsGroup('ios', name)),
   }
 }
 
@@ -72,6 +85,9 @@ export function appShellConfigSwift(config, env) {
   const hot = config.capabilities.includes('hotUpdate') ? config.ios.hotUpdate : null
   return `// 由 appshell prebuild 生成，来源：appshell.config.json。不要手改。
 enum AppShellConfig {
+    static let startupTimeoutMs = ${config.diagnostics?.startupTimeoutMs ?? 0}
+    static let startupProbe = ${JSON.stringify(startupProbe(config.diagnostics))}
+    static let runtimeInfo = ${JSON.stringify(JSON.stringify(runtimeInfo(config, 'ios', env)))}
     static let appName = ${JSON.stringify(config.app.name)}
     static let environment = ${JSON.stringify(env.name)}
     static let pullToRefresh = ${refresh.enabled}
@@ -98,13 +114,21 @@ enum AppShellPermissions {
 `
 }
 
-export function appShellPluginsSwift(capabilities, extensionPlugins = []) {
-  const lines = []
+export function appShellPluginsSwift(capabilities, extensionPlugins = [], backgroundSessions = []) {
+  const lines = ['        bridge.registerPluginInstance(ShellRuntimePlugin())']
   const launch = []
   const background = []
+  for (const plugin of backgroundSessions) {
+    launch.push(`        ${plugin}.reconnect()`)
+    background.push(`        if ${plugin}.handleEvents(identifier, completion) { return true }`)
+  }
   const registered = []
   let webRoot = '        return nil'
   const registerFailed = []
+  if (capabilities.includes('backgroundJobs')) {
+    lines.push('        bridge.registerPluginInstance(BackgroundJobsPlugin())')
+    launch.push('        BackgroundJobsPlugin.registerScheduler()')
+  }
   if (capabilities.includes('backgroundUpload')) {
     lines.push('        bridge.registerPluginInstance(BackgroundUploadPlugin())')
     launch.push('        BackgroundUploadManager.shared.reconnect()')
@@ -199,13 +223,11 @@ export function prebuildIos(config, env, { allowDirty }) {
     if (!fs.existsSync(path.join(extensionDir, item))) fail(`ios.extension 里声明的 ${item} 在 ${extension.dir} 下不存在`)
   }
   if (extension && extensionSources.length === 0) fail(`ios.extension.dir 里没有 .swift 源码：${extension.dir}`)
-  const layout = iosLayout(config.capabilities, config.permissions, extensionSources)
-  const clash = extensionSources.find(name => layout.sources.indexOf(name) !== layout.sources.lastIndexOf(name))
-  if (clash) fail(`ios.extension 的 ${clash} 与外壳源码同名`)
+  const layout = iosLayout(config.capabilities, config.permissions, extensionSources, config)
   if (layout.unsupported.length) {
     log(`iOS 尚未实现能力组 ${layout.unsupported.join(', ')}，生成的包里不包含；Web 端须按插件存在与否降级`)
   }
-  const web = buildWeb(config, { platform: 'ios', env, appId: config.ios.bundleId, build: config.ios.buildNumber, allowDirty })
+  const web = buildWeb(config, { platform: 'ios', env, appId: config.ios.bundleId, build: config.ios.buildNumber, appVersion: config.ios.version, allowDirty })
   const work = workDir(config, 'ios')
   fs.rmSync(work, { recursive: true, force: true })
   fs.mkdirSync(work, { recursive: true })
@@ -241,13 +263,14 @@ export function prebuildIos(config, env, { allowDirty }) {
     fs.writeFileSync(path.join(broadcastDir, 'AppShellScreenConfig.swift'), screenConfig)
     fs.copyFileSync(path.join(TEMPLATE, 'broadcast', 'Info.plist'), path.join(broadcastDir, 'Info.plist'))
   }
+  for (const { dir, file } of layout.pluginFiles) fs.copyFileSync(path.join(dir, file), path.join(appDir, file))
   for (const name of extensionSources) fs.copyFileSync(path.join(extensionDir, name), path.join(appDir, name))
   if (extension) {
     // 资源放进 App 目录；整个扩展目录另拷一份到 ios/extension（Swift Package、构建脚本从那里取，见 APPSHELL_EXTENSION_DIR）
     for (const name of extension.resources) copyDir(path.join(extensionDir, name), path.join(appDir, name))
     copyDir(extensionDir, path.join(work, 'ios', 'extension'))
   }
-  fs.writeFileSync(path.join(appDir, 'AppShellPlugins.swift'), appShellPluginsSwift(config.capabilities, extension ? extension.plugins : []))
+  fs.writeFileSync(path.join(appDir, 'AppShellPlugins.swift'), appShellPluginsSwift(config.capabilities, [...(extension?.plugins ?? []), ...layout.pluginClasses], layout.backgroundSessions))
   for (const entry of fs.readdirSync(resources)) {
     const target = path.join(appDir, 'Assets.xcassets', entry)
     fs.rmSync(target, { recursive: true, force: true })
@@ -267,6 +290,7 @@ export function prebuildIos(config, env, { allowDirty }) {
       deploymentTarget: config.ios.deploymentTarget,
       deviceFamily: config.ios.deviceFamily,
       backgroundModes: [
+        ...(config.capabilities.includes('backgroundJobs') ? ['fetch'] : []),
         ...(config.capabilities.includes('recording') && config.ios.backgroundRecording ? ['audio'] : []),
         ...(config.capabilities.includes('push') ? ['remote-notification'] : []),
       ],

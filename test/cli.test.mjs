@@ -27,3 +27,11 @@ test('CLI refuses artifact publishing before building when the adapter is disabl
   assert.equal(result.status, 1)
   assert.match(result.stderr, /release 为 null/)
 })
+
+test('doctor checks only the requested engine and rejects unknown targets', () => {
+  const desktop = run(['doctor', 'desktop'])
+  assert.equal(desktop.status, 0, desktop.stderr)
+  assert.doesNotMatch(desktop.stdout, /nsh/)
+  assert.match(desktop.stdout, /electron-builder/)
+  assert.equal(run(['doctor', 'typo']).status, 1)
+})

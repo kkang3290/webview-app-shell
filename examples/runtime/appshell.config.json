@@ -1,0 +1,145 @@
+{
+  "schemaVersion": 1,
+  "engine": "webview",
+  "app": {
+    "name": "ExampleApp",
+    "version": "1.0.0"
+  },
+  "web": {
+    "command": [
+      "node",
+      "build.mjs"
+    ],
+    "outDir": "dist",
+    "version": {
+      "packageJson": "package.json"
+    }
+  },
+  "environments": {
+    "test": {
+      "remoteConfig": {
+        "url": null,
+        "ttlSeconds": 3600,
+        "defaults": { "showBrowser": true }
+      },
+      "buildEnv": {},
+      "artifactEnvironment": "test",
+      "desktop": null
+    },
+    "prod": {
+      "buildEnv": {},
+      "artifactEnvironment": "prod",
+      "desktop": null
+    }
+  },
+  "capabilities": [
+    "backgroundJobs",
+    "hotUpdate"
+  ],
+  "permissions": [
+    "camera",
+    "location"
+  ],
+  "diagnostics": {
+    "startupTimeoutMs": 10000,
+    "readiness": "auto"
+  },
+  "navigation": {
+    "nativeBackEvent": "appshell:back",
+    "rootPages": [
+      {
+        "path": "/",
+        "childQuery": ["panel=files"]
+      }
+    ],
+    "shortcuts": []
+  },
+  "theme": {
+    "startupBackground": "#FFFFFF",
+    "startupInk": "#111111",
+    "startupActive": "#3366CC",
+    "legacyNavigationBar": "#FFFFFF"
+  },
+  "strings": {
+    "backAgainToDesktop": "再按一次返回桌面"
+  },
+  "wechat": null,
+  "push": null,
+  "screenCapture": null,
+  "android": {
+    "applicationId": "org.appshell.runtimeexample",
+    "versionCode": 1,
+    "storageDir": "ExampleApp",
+    "resources": "resources/android",
+    "nativeHttp": false,
+    "signing": {
+      "propertiesFile": null
+    },
+    "hotUpdate": {
+      "apply": "prompt",
+      "latestUrl": {
+        "test": "https://updates.example.com/android/test/latest.json",
+        "prod": "https://updates.example.com/android/prod/latest.json"
+      },
+      "compatibility": {
+        "minShellVersion": "1.0.0",
+        "bridgeVersion": 1
+      },
+      "rollout": 100
+    },
+    "legacyActivities": [],
+    "extension": null
+  },
+  "ios": {
+    "bundleId": "org.appshell.runtimeexample",
+    "version": "1.0.0",
+    "buildNumber": 1,
+    "deploymentTarget": "17.0",
+    "deviceFamily": "1,2",
+    "teamId": null,
+    "resources": "resources/ios",
+    "nativeHttp": false,
+    "backgroundRecording": false,
+    "pullToRefresh": {
+      "enabled": false,
+      "blockSelector": null
+    },
+    "usageDescriptions": {
+      "NSCameraUsageDescription": "点击拍照或扫码时访问相机。",
+      "NSLocationWhenInUseUsageDescription": "点击定位时获取一次当前位置，仅在本页展示。",
+      "NSFaceIDUsageDescription": "点击验证时使用面容 ID 确认本机用户身份。"
+    },
+    "extension": null,
+    "hotUpdate": {
+      "apply": "prompt",
+      "latestUrl": {
+        "test": "https://updates.example.com/ios/test/latest.json",
+        "prod": "https://updates.example.com/ios/prod/latest.json"
+      },
+      "compatibility": {
+        "minShellVersion": "1.0.0",
+        "bridgeVersion": 1
+      },
+      "rollout": 100,
+      "bundleAppId": "org.appshell.runtimeexample"
+    }
+  },
+  "desktop": null,
+  "release": null,
+  "plugins": [
+    "builtin:pages",
+    "builtin:dialogs",
+    "plugins/echo",
+    "builtin:secure-storage",
+    "builtin:files",
+    "builtin:downloads",
+    "builtin:browser",
+    "builtin:camera",
+    "builtin:photos",
+    "builtin:scanner",
+    "builtin:biometrics",
+    "builtin:location",
+    "builtin:clipboard",
+    "builtin:share"
+  ]
+}

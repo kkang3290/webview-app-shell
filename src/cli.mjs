@@ -4,8 +4,8 @@ import { createRequire } from 'node:module'
 import fs from 'node:fs'
 import path from 'node:path'
 
-import { environment, ConfigError, WEBVIEW_PLATFORMS, NSH_PLATFORMS } from './config.mjs'
-import { resolveProject, lockContents, credentialsFor, SOURCE_FILE } from './source.mjs'
+import { environment, parseConfig, CONFIG_FILE, ConfigError, WEBVIEW_PLATFORMS, NSH_PLATFORMS } from './config.mjs'
+import { findProject, resolveProject, lockContents, credentialsFor } from './source.mjs'
 import { useContext } from './context.mjs'
 import { verifyApollo, packCredentialsCommand } from './apollo-commands.mjs'
 import { prebuildHarmony, buildHarmony, doctorHarmony } from './harmony.mjs'
@@ -16,13 +16,24 @@ import { prebuildDesktop, buildDesktop } from './desktop.mjs'
 import { prepareNsh, buildNsh } from './nsh.mjs'
 import { prebuildMiniprogram, buildMiniprogram } from './miniprogram.mjs'
 import { ArtifactHttpError, createClient, publishRelease, resolveToken } from './artifact.mjs'
+import { validRelease } from '../web/app-update.js'
+import { validSettings } from '../web/config-schema.js'
+import { builtinCatalog, createPlugin, runtimePlan, runtimeInfo } from './plugins.mjs'
 import { buildWebBundle, publish } from './publish.mjs'
+import { runPipeline } from './pipeline.mjs'
 
 const USAGE = `appshell — 把 Web 应用打成 Android / iOS 安装包与热更新包
 
 用法：
+  appshell pipeline --env <环境> --target android:webbundle [--target ios:webbundle] [--execute] [--candidate]
+  appshell app-update <android|ios|desktop> --env <环境> [--minimum-version 1.0.0] [--notes <说明>]
+  appshell remote-config <android|ios|desktop> --env <环境> --revision <正整数> --values <JSON文件>
+  appshell plugin list                                 列出随包提供的插件
+  appshell plugin create <Name>                        生成三端本地插件
+  appshell plugin add <builtin:名称|项目内插件目录>      校验并登记插件
+  appshell capabilities <平台> --env <环境>              列出本次构建的能力组与插件
   appshell config   --env <环境>                       校验并打印解析后的配置
-  appshell doctor   [android|ios|miniprogram|harmony]   检查本机工具链（harmony 读当前目录的配置）
+  appshell doctor   [android|ios|desktop|miniprogram|harmony|nsh]   检查本机工具链（harmony 读当前目录的配置）
   appshell prebuild harmony --env <环境> [--allow-dirty]
   appshell build    harmony --env <环境> --type debug|release [--allow-dirty]
   appshell prebuild <android|ios|desktop|miniprogram> --env <环境> [--allow-dirty]
@@ -30,7 +41,7 @@ const USAGE = `appshell — 把 Web 应用打成 Android / iOS 安装包与热�
   appshell build    <android|ios|desktop> --env <环境> --type debug|release [--simulator] [--os darwin|win32] [--allow-dirty]
   appshell build    miniprogram --env <环境> [--allow-dirty]
                                                        生成并编译，产物在 .appshell/out
-  appshell webbundle <android|desktop> --env <环境>     只打热更新包
+  appshell webbundle <android|ios|desktop> --env <环境>     只打热更新包
   appshell publish  <android|ios|desktop|miniprogram> --env <环境> --kind app|webbundle [--os darwin|win32] [--notes 文本] [--dry-run] [--token-env 变量名] [--candidate]
 
 miniprogram（仅 webview 引擎）：prebuild / build 不传 --type；build 输出工程 zip，不是 wxapkg。
@@ -44,7 +55,7 @@ harmony（仅 webview 引擎，配置 harmony 段后可用）：prebuild / build
 nsh 引擎（engine: "nsh"）：build / prebuild / publish 支持 android / ios / desktop / web，不支持 miniprogram / harmony（nsh 0.4.0 没有 OTA）。
                                                        构建并直接发布到 Artifact Service；令牌用 --token-env 显式指定
                                                        --candidate：只上传为候选，不改线上版本，在配置的制品服务中选择上线
-                                                       iOS：上传到 App Store Connect（TestFlight），需要环境变量
+                                                       iOS app：上传到 App Store Connect（TestFlight），需要环境变量
                                                        APPSHELL_ASC_KEY_PATH / APPSHELL_ASC_KEY_ID / APPSHELL_ASC_ISSUER_ID
 
 签名（证书在打包机上，只认环境变量；都不给就不签）：
@@ -123,7 +134,40 @@ function has(command, args) {
   return spawnSync(command, args, { stdio: 'ignore' }).status === 0
 }
 
+function managePlugin(args) {
+  if (args.length === 1 && args[0] === 'list') {
+    process.stdout.write(JSON.stringify(builtinCatalog(), null, 2) + '\n')
+    return 0
+  }
+  if (args.length !== 2 || !['add', 'create'].includes(args[0])) throw new AppShellError('用法 appshell plugin list | create <Name> | add <builtin:名称|项目内插件目录>')
+  const { root, mode } = findProject(process.cwd())
+  if (mode !== 'file') throw new AppShellError('Apollo 项目请在构建配置中登记 plugins')
+  const file = path.join(root, CONFIG_FILE)
+  const original = fs.readFileSync(file, 'utf8')
+  let raw
+  try { raw = JSON.parse(original) } catch { throw new ConfigError('无法读取 ' + CONFIG_FILE) }
+  if (raw?.engine !== 'webview') throw new AppShellError('plugin 只支持 webview 项目')
+  if (args[0] === 'create') {
+    const dir = createPlugin(root, args[1], parseConfig(raw, root).pluginSpecs)
+    log('已创建 ' + dir + '，可运行 appshell plugin add ' + dir + ' 登记')
+    return 0
+  }
+  if (!('plugins' in raw)) raw.plugins = []
+  if (!Array.isArray(raw.plugins)) throw new ConfigError('plugins 必须是数组')
+  raw.plugins.push(args[1])
+  const config = parseConfig(raw, root)
+  const tmp = file + '.' + process.pid + '.tmp'
+  fs.writeFileSync(tmp, JSON.stringify(raw, null, 2) + '\n', { flag: 'wx', mode: fs.statSync(file).mode })
+  try {
+    if (fs.readFileSync(file, 'utf8') !== original) throw new ConfigError('配置已被其他进程修改，请重试')
+    fs.renameSync(tmp, file)
+  } finally { fs.rmSync(tmp, { force: true }) }
+  log('已登记插件 ' + config.pluginSpecs.at(-1).name)
+  return 0
+}
+
 async function doctor(platform, values) {
+  if (platform && ![...WEBVIEW_PLATFORMS, 'nsh'].includes(platform)) throw new AppShellError('未知目标 ' + platform)
   const checks = []
   const [major, minor] = process.versions.node.split('.').map(Number)
   checks.push(['Node ≥ 22.18', major > 22 || (major === 22 && minor >= 18)])
@@ -158,7 +202,13 @@ async function doctor(platform, values) {
       ci = true
     } catch {}
     checks.push(['miniprogram-ci（随 app-shell 锁定安装）', ci])
-  } else {
+  } else if (platform === 'desktop') {
+    const resolve = createRequire(path.join(PACKAGE_ROOT, 'package.json')).resolve
+    let installed = false
+    try { installed = Boolean(resolve('electron-builder/package.json')) } catch {}
+    checks.push(['electron-builder', installed])
+    checks.push(['tar', has('tar', ['--version'])])
+  } else if (!platform || platform === 'nsh') {
     checks.push(['nsh（nsh 引擎用）', has('nsh', ['--version'])])
   }
   for (const [name, ok] of checks) process.stdout.write(`${ok ? '✓' : '✗'} ${name}\n`)
@@ -184,11 +234,16 @@ export async function main(argv) {
       type: { type: 'string' },
       kind: { type: 'string' },
       notes: { type: 'string' },
+      'minimum-version': { type: 'string' },
+      revision: { type: 'string' },
+      values: { type: 'string' },
       robot: { type: 'string' },
       simulator: { type: 'boolean' },
       os: { type: 'string' },
       'allow-dirty': { type: 'boolean' },
       'dry-run': { type: 'boolean' },
+      execute: { type: 'boolean' },
+      target: { type: 'string', multiple: true },
       'token-env': { type: 'string' },
       candidate: { type: 'boolean' },
       lock: { type: 'string' },
@@ -206,6 +261,8 @@ export async function main(argv) {
   })
   let restoreContext = () => {}
   try {
+    if (command !== 'pipeline' && (values.target || values.execute)) throw new AppShellError('--target 和 --execute 仅用于 pipeline')
+    if (command === 'plugin') return managePlugin(positionals)
     if (command === 'doctor') return await doctor(positionals[0], values)
     if (command === 'publish-file') return await publishFile(values)
     if (command === 'credentials') return packCredentialsCommand(positionals, values)
@@ -219,7 +276,47 @@ export async function main(argv) {
     }
     const config = resolved.config
     const env = resolved.env ?? environment(config, values.env)
+    if (command === 'app-update' || command === 'remote-config') {
+      const [platform] = positionals
+      if (positionals.length !== 1 || config.engine !== 'webview' || !['android', 'ios', 'desktop'].includes(platform) || !config[platform]) {
+        throw new AppShellError(command + ' 需要已配置的 android、ios 或 desktop 平台')
+      }
+      const { appId, version } = runtimeInfo(config, platform, env)
+      const target = { schemaVersion: 1, appId, platform, environment: env.name }
+      if (command === 'remote-config') {
+        if (!env.remoteConfig) throw new AppShellError('当前环境未声明 remoteConfig')
+        const revision = Number(values.revision)
+        if (!/^[1-9]\d*$/.test(values.revision) || !Number.isSafeInteger(revision)) {
+          throw new AppShellError('--revision 需要正整数')
+        }
+        if (!values.values) throw new AppShellError('请用 --values 指定 JSON 文件')
+        let overrides
+        try { overrides = JSON.parse(fs.readFileSync(values.values, 'utf8')) }
+        catch { throw new AppShellError('--values 需要可读的 JSON 文件') }
+        if (!validSettings(overrides, env.remoteConfig.defaults)) {
+          throw new AppShellError('--values 中的字段名和类型必须符合 remoteConfig.defaults')
+        }
+        const output = JSON.stringify({ ...target, revision, values: overrides }, null, 2) + '\n'
+        if (Buffer.byteLength(output) > 65536) throw new AppShellError('--values 生成的配置超过 64 KiB')
+        process.stdout.write(output)
+        return 0
+      }
+      const minimumVersion = values['minimum-version'] ?? '0.0.0'
+      if (!validRelease(version, minimumVersion)) throw new AppShellError('--minimum-version 需要不高于当前应用版本的三段版本号')
+      process.stdout.write(JSON.stringify({ ...target,
+        version, minimumVersion, notes: values.notes ?? '' }, null, 2) + '\n')
+      return 0
+    }
+    if (config.engine === 'webview' && ['build', 'prebuild', 'publish', 'webbundle'].includes(command)) {
+      const target = platformArg(positionals, command, config)
+      if (!config[target]) throw new AppShellError('appshell.config.json 没有配置 ' + target)
+    }
     restoreContext = useContext(resolved.context)
+    if (command === 'pipeline') {
+      if (positionals.length) throw new AppShellError('请用 --target 平台:类型 指定每一个发布目标')
+      await runPipeline(config, env, resolved.context, values)
+      return 0
+    }
     // Apollo 模式：本次操作要用的凭据先取回并核对版本，任何构建开始之前就失败
     await resolved.context.prepare(credentialsFor(command, positionals[0], { type: values.type, kind: values.kind, dryRun: Boolean(values['dry-run']) }))
     const allowDirty = Boolean(values['allow-dirty'])
@@ -249,6 +346,11 @@ export async function main(argv) {
     }
     if (config.engine === 'nsh' && command !== 'config') return await runNsh(command, config, env, positionals, values, allowDirty)
     switch (command) {
+      case 'capabilities': {
+        const platform = platformArg(positionals, command, config)
+        process.stdout.write(JSON.stringify(runtimePlan(config, platform), null, 2) + '\n')
+        return 0
+      }
       case 'config':
         // 构建配置本身不含签名材料（材料在单独的 namespace），只额外打印公开来源信息
         process.stdout.write(`${JSON.stringify({ ...config, environment: env, configSource: resolved.context.provenance() ?? { source: 'file' } }, null, 2)}\n`)

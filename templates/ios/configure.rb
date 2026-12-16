@@ -205,6 +205,10 @@ if background_modes.empty?
 else
   plist['UIBackgroundModes'] = background_modes
 end
+if shell.fetch('capabilities').include?('backgroundJobs')
+  identifier = shell.fetch('applicationId') + '.appshell.refresh'
+  plist['BGTaskSchedulerPermittedIdentifiers'] = Array(plist['BGTaskSchedulerPermittedIdentifiers']) | [identifier]
+end
 Xcodeproj::Plist.write_to_path(plist, plist_path)
 
 podfile_path = File.join(ios_root, 'App/Podfile')

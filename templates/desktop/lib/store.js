@@ -104,5 +104,5 @@ function level(pcm) {
 
 module.exports = {
   META_FILE, ARCHIVE_FILE, chunkName, sessionDir, createSession, writeMeta, readMeta, writeChunk, readChunks,
-  deleteChunks, list, level,
+  deleteChunks, list, level, atomicWrite,
 }

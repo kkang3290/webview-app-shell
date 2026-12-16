@@ -117,7 +117,7 @@ export function parseTools(value) {
   return Object.freeze(value)
 }
 
-export function parseCredentialRefs(value, buildAppId) {
+function parseCredentialRefs(value) {
   const where = 'Apollo _credentials'
   if (!value || typeof value !== 'object' || Array.isArray(value)) bad(where, '必须是对象')
   for (const [name, ref] of Object.entries(value)) {
@@ -133,7 +133,7 @@ export function parseCredentialRefs(value, buildAppId) {
 }
 
 /** Build namespace items -> { raw appshell config, tools, credentialRefs }. One JSON item per top-level key. */
-export function assembleBuildConfig(configurations, buildAppId) {
+export function assembleBuildConfig(configurations) {
   const where = 'Apollo 构建配置'
   if (configurations.schemaVersion !== '1') bad(`${where}.schemaVersion`, '只支持 1')
   const raw = { schemaVersion: 1 }
@@ -144,7 +144,7 @@ export function assembleBuildConfig(configurations, buildAppId) {
   }
   for (const key of ['_tools', '_credentials']) if (!(key in configurations)) bad(`${where}.${key}`, '缺失（没有就写 {}）')
   const tools = parseTools(parseJsonItem(configurations, '_tools', where))
-  const credentialRefs = parseCredentialRefs(parseJsonItem(configurations, '_credentials', where), buildAppId)
+  const credentialRefs = parseCredentialRefs(parseJsonItem(configurations, '_credentials', where))
   return { raw, tools, credentialRefs }
 }
 
@@ -192,7 +192,7 @@ export async function resolveProject(start, { envName, lockFile, fetchImpl, env 
     const fetched = await fetchNamespace({ endpoint, appId: source.appId, cluster: source.cluster, namespace: source.namespace, secret: secretFor(source.appId), fetchImpl })
     snapshot = { releaseKey: fetched.releaseKey, configurations: fetched.configurations, digest: configurationsDigest(fetched.configurations) }
   }
-  const { raw, tools, credentialRefs } = assembleBuildConfig(snapshot.configurations, source.appId)
+  const { raw, tools, credentialRefs } = assembleBuildConfig(snapshot.configurations)
   const config = parseConfig(raw, root, { mode: 'apollo' })
   const provenance = Object.freeze({ source: 'apollo', appId: source.appId, cluster: source.cluster, namespace: source.namespace, releaseKey: snapshot.releaseKey, digest: snapshot.digest })
   const loadCredential = async name => {
@@ -222,8 +222,8 @@ export function credentialsFor(command, platform, { type, kind, dryRun }) {
   const upload = dryRun ? [] : ['artifact']
   if (command === 'publish') {
     if (platform === 'miniprogram') return dryRun ? [] : ['wechat']
-    if (platform === 'ios') return ['appleAsc']
     if (kind === 'webbundle') return upload
+    if (platform === 'ios') return ['appleAsc']
     if (platform === 'harmony') return ['harmony', ...upload]
     if (platform === 'android') return ['android', ...upload]
     if (platform === 'desktop') return ['appleAsc', ...upload]

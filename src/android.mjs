@@ -1,9 +1,11 @@
 // Android：模板 + 已启用能力组 + 业务资源 → 一次性生成的 Gradle 工程（.appshell/android）。
 // 生成目录可以随时删掉重来，业务仓库不保存任何原生工程文件。
+import { startupProbe } from './diagnostics.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 
 import { buildWeb, MANIFEST_FILE } from './web.mjs'
+import { pluginsFor, runtimeInfo, enabledGroups } from './plugins.mjs'
 import { operationContext } from './context.mjs'
 import {
   TEMPLATES, fail, log, run, copyDir, linkCapacitor, cap, javaString, xmlText, workDir, outDir, artifactName,
@@ -119,7 +121,11 @@ export function shellJson(config, env, signingFile) {
     versionName: config.app.version,
     versionCode: config.android.versionCode,
     environment: env.name,
-    capabilities: config.capabilities,
+    capabilities: enabledGroups(config, 'android'),
+    pluginModules: pluginsFor(config, 'android').map(spec => ({
+      module: 'plugin-' + spec.name, namespace: 'org.appshell.plugins.' + spec.name,
+      dependencies: spec.platforms.android.dependencies ?? [],
+    })),
     signing: { propertiesFile: signingFile },
     push: pushGradle(config),
     // Kotlin：屏幕共享模板是 Kotlin；业务扩展模块总是开 Kotlin（Java 也能编）
@@ -139,6 +145,10 @@ export function appShellConfigJava(config, env) {
 
 // 由 appshell prebuild 生成，来源：appshell.config.json。不要手改。
 public final class AppShellConfig {
+    public static final int STARTUP_TIMEOUT_MS = ${config.diagnostics?.startupTimeoutMs ?? 0};
+    public static final String STARTUP_PROBE = ${javaString(startupProbe(config.diagnostics))};
+    public static final String RUNTIME_INFO = ${javaString(JSON.stringify(runtimeInfo(config, 'android', env)))};
+    public static final String SHELL_VERSION = ${javaString(config.app.version)};
     public static final String APPLICATION_ID = ${javaString(config.android.applicationId)};
     public static final String APP_NAME = ${javaString(config.app.name)};
     public static final String ENVIRONMENT = ${javaString(env.name)};
@@ -189,7 +199,8 @@ ${shortcuts.join('\n')}
 }
 
 export function appShellPluginsJava(capabilities, extensionPlugins = []) {
-  const register = []
+  const register = ['        activity.registerPlugin(ShellRuntimePlugin.class);']
+  if (capabilities.includes('backgroundJobs')) register.push('        activity.registerPlugin(BackgroundJobsPlugin.class);')
   const before = []
   if (capabilities.includes('recording')) {
     register.push('        activity.registerPlugin(RecordingKeepAlivePlugin.class);')
@@ -312,14 +323,9 @@ export function pushPermissionRemovals(permissions) {
   return ['    <!-- 剔除推送 SDK 带进来的与推送无关的敏感权限 -->', ...lines].join('\n')
 }
 
-/** 有 Android 实现的能力组（templates/android/capabilities 下有目录）；windows 等只在桌面的能力不进 Android 工程。 */
-export function androidCapabilities(capabilities) {
-  return capabilities.filter(name => fs.existsSync(path.join(TEMPLATE, 'capabilities', name, 'manifest.json')))
-}
-
 /** 能力组 → 模板目录：推送按 provider 选极光（push）或个推（push-getui）。 */
-export function capabilityTemplates(config) {
-  return androidCapabilities(config.capabilities)
+function capabilityTemplates(config) {
+  return enabledGroups(config, 'android')
     .map(name => (name === 'push' && config.push.android.provider === 'getui' ? 'push-getui' : name))
 }
 
@@ -370,18 +376,16 @@ export function prepareExtensionModule(config, android) {
   for (const entry of fs.readdirSync(source)) {
     if (entry !== 'src') fail(`android.extension.dir 只能包含 src/（build.gradle 由外壳生成），发现 ${entry}`)
   }
-  const target = path.join(android, EXTENSION_MODULE)
-  copyDir(source, target)
+  prepareLibrary(android, EXTENSION_MODULE, source)
+}
+
+function prepareLibrary(android, name, source) {
+  const target = path.join(android, name)
+  copyDir(path.join(source, 'src'), path.join(target, 'src'))
   fs.copyFileSync(path.join(TEMPLATE, 'extension.gradle'), path.join(target, 'build.gradle'))
   const manifest = path.join(target, 'src', 'main', 'AndroidManifest.xml')
   if (!fs.existsSync(manifest)) fs.writeFileSync(manifest, '<?xml version="1.0" encoding="utf-8"?>\n<manifest />\n')
-  fs.appendFileSync(path.join(android, 'settings.gradle'), `\ninclude ':${EXTENSION_MODULE}'\n`)
-}
-
-// File mode: android.signing.propertiesFile; Apollo mode: a private temp properties file built from
-// the android credential. Either way Gradle only ever sees a properties-file path.
-function signingPropertiesFile(config, type) {
-  return operationContext().androidSigningProperties(config, type)
+  fs.appendFileSync(path.join(android, 'settings.gradle'), `\ninclude ':${name}'\n`)
 }
 
 export function prebuildAndroid(config, env, { allowDirty, type }) {
@@ -407,7 +411,8 @@ export function prebuildAndroid(config, env, { allowDirty, type }) {
   const android = path.join(work, 'android')
   copyDir(path.join(TEMPLATE, 'project'), android)
   const app = path.join(android, 'app', 'src')
-  for (const capability of capabilityTemplates(config)) {
+  const templates = capabilityTemplates(config)
+  for (const capability of templates) {
     const source = path.join(TEMPLATE, 'capabilities', capability)
     for (const set of ['main', 'test', 'androidTest']) {
       if (fs.existsSync(path.join(source, set))) copyDir(path.join(source, set), path.join(app, set))
@@ -416,9 +421,12 @@ export function prebuildAndroid(config, env, { allowDirty, type }) {
   const javaDir = path.join(app, 'main', 'java', PACKAGE_PATH)
   fs.writeFileSync(path.join(javaDir, 'AppShellConfig.java'), appShellConfigJava(config, env))
   const extension = config.android.extension
-  fs.writeFileSync(path.join(javaDir, 'AppShellPlugins.java'), appShellPluginsJava(config.capabilities, extension ? extension.plugins : []))
+  const plugins = pluginsFor(config, 'android')
+  for (const spec of plugins) prepareLibrary(android, 'plugin-' + spec.name, path.join(spec.base, 'android'))
+  const classes = [...(extension?.plugins ?? []), ...plugins.map(spec => spec.platforms.android.className)]
+  fs.writeFileSync(path.join(javaDir, 'AppShellPlugins.java'), appShellPluginsJava(config.capabilities, classes))
   const manifestPath = path.join(app, 'main', 'AndroidManifest.xml')
-  fs.writeFileSync(manifestPath, assembleManifest(fs.readFileSync(manifestPath, 'utf8'), capabilityTemplates(config),
+  fs.writeFileSync(manifestPath, assembleManifest(fs.readFileSync(manifestPath, 'utf8'), templates,
     config.permissions, config.android.legacyActivities, config.push?.android.provider))
   if (extension) prepareExtensionModule(config, android)
   const res = path.join(app, 'main', 'res')
@@ -427,7 +435,7 @@ export function prebuildAndroid(config, env, { allowDirty, type }) {
   fs.writeFileSync(path.join(res, 'values', 'appshell_colors.xml'), xml.colors)
   copyDir(path.join(config.root, config.android.resources), res)
   fs.writeFileSync(path.join(android, 'appshell.json'),
-    JSON.stringify(shellJson(config, env, signingPropertiesFile(config, type)), null, 2) + '\n')
+    JSON.stringify(shellJson(config, env, operationContext().androidSigningProperties(config, type)), null, 2) + '\n')
   const push = pushGradle(config)
   if (push?.huaweiServicesFile) {
     if (!fs.existsSync(push.huaweiServicesFile)) fail(`华为通道配置文件不存在：${push.huaweiServicesFile}`)

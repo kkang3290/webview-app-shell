@@ -11,7 +11,23 @@ final class AppShellLinks {
     private var urlHandlers: [(URL) -> Void] = []
     private var activityHandlers: [(NSUserActivity) -> Void] = []
 
+    // Web SDK 与旧业务扩展各自消费，任一方订阅都不会清空另一方的冷启动链接。
+    private var launches: [[String: String]] = []
+    var launchSignal: (() -> Void)?
+
+    private func enqueue(_ url: URL) {
+        if launches.count >= 32 { launches.removeFirst() }
+        launches.append(["source": "deeplink", "url": url.absoluteString])
+        launchSignal?()
+    }
+
+    func takeLaunches() -> [[String: String]] {
+        defer { launches.removeAll() }
+        return launches
+    }
+
     func open(_ url: URL) {
+        enqueue(url)
         if self.urlHandlers.isEmpty {
             self.pendingURLs = Array((self.pendingURLs + [url]).suffix(8))
             return
@@ -20,6 +36,7 @@ final class AppShellLinks {
     }
 
     func resume(_ activity: NSUserActivity) {
+        if let url = activity.webpageURL { enqueue(url) }
         if self.activityHandlers.isEmpty {
             self.pendingActivities = Array((self.pendingActivities + [activity]).suffix(8))
             return

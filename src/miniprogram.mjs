@@ -280,7 +280,7 @@ export async function uploadMiniprogram(config, env, { work, keyPath, notes, rob
   }
 }
 
-export async function publishMiniprogram(config, env, { dryRun = false, notes, robot, ci } = {}) {
+export async function publishMiniprogram(config, env, { dryRun = false, notes, robot, ci, prepareOnly = false } = {}) {
   validate(config, env)
   const options = uploadOptions(notes, robot)
   let keyPath
@@ -295,6 +295,7 @@ export async function publishMiniprogram(config, env, { dryRun = false, notes, r
     log('dry-run，已生成 Mini Program 工程与归档，未加载上传 SDK、未读取密钥、未上传')
     return { artifact, plan }
   }
-  const result = await uploadMiniprogram(config, env, { work: artifact.work, keyPath, notes: options.desc, robot, ci })
-  return { artifact, plan, result }
+  const dispatch = () => uploadMiniprogram(config, env, { work: artifact.work, keyPath, notes: options.desc, robot, ci })
+  if (prepareOnly) return { artifact, plan, dispatch }
+  return { artifact, plan, result: await dispatch() }
 }

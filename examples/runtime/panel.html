@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>App Shell · Panel</title>
+<style>
+  body { margin: 2rem; font: 16px/1.6 system-ui; color: #182c44; background: #f2f6fc }
+  h1 { font-size: 1.1rem; margin: 0 }
+  output { display: block; font-size: 3rem; font-weight: 600; color: #1649b1 }
+  @media (prefers-color-scheme: dark) {
+    body { background: #111827; color: #e5edff }
+    output { color: #8db6ff }
+  }
+</style>
+<h1>辅助窗口</h1>
+<p>主窗口发来的消息序号</p>
+<output aria-live="polite">—</output>
+<script type="module">
+  import { shell } from './sdk/index.js'
+  await shell.ready({ required: ['channels.request'] })
+  const locale = await shell.preferences.configure({ messages: { zh: {}, en: {} }, fallback: 'zh' })
+  if (locale.resolvedLocale === 'en') {
+    document.querySelector('h1').textContent = 'Panel'
+    document.querySelector('p').textContent = 'Message number from the main window'
+  }
+  const output = document.querySelector('output')
+  await shell.channels.handle({ topic: 'demo.count', handler({ from, data }) {
+    if (from !== 'main' || !Number.isInteger(data)) throw Error('INVALID_ARGUMENT')
+    output.textContent = String(data)
+    return data
+  } })
+  await shell.channels.request({ to: 'main', topic: 'demo.ready' })
+</script>
+</html>

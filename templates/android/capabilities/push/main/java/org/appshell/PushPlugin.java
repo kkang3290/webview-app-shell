@@ -164,6 +164,7 @@ public class PushPlugin extends Plugin {
     /** 点开通知：页面活着就推 opened；同时留一份给冷启动后的 getLaunchNotification。 */
     static void onOpened(Context context, JSObject payload) {
         synchronized (PushPlugin.class) {
+            payload.put("openId", java.util.UUID.randomUUID().toString());
             launchNotification = payload;
         }
         PushPlugin plugin = current;
