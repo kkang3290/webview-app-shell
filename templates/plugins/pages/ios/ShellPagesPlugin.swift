@@ -9,11 +9,18 @@ final class ShellPagesPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func open(_ call: CAPPluginCall) {
         let cancel = call.getString("cancel") ?? "返回"
-        guard let title = call.getString("title"), !title.isEmpty, title.utf16.count <= 100, cancel.utf16.count <= 40,
-              let rows = call.getArray("rows", JSObject.self), (1...100).contains(rows.count),
+        guard let title = call.getString("title"), !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              title.utf16.count <= 100, cancel.utf16.count <= 40,
+              let rawRows = call.getArray("rows"), (1...100).contains(rawRows.count),
+              let rows = call.getArray("rows", JSObject.self), rows.count == rawRows.count,
               rows.allSatisfy({ row in
-                  guard let text = row["title"] as? String, !text.isEmpty, text.utf16.count <= 100 else { return false }
-                  return (row["detail"] as? String ?? "").utf16.count <= 500
+                  guard let text = row["title"] as? String,
+                        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                        text.utf16.count <= 100 else { return false }
+                  if let detail = row["detail"] {
+                      guard let text = detail as? String, text.utf16.count <= 500 else { return false }
+                  }
+                  return true
               }) else { return call.reject("页面参数无效", "INVALID_ARGUMENT") }
         DispatchQueue.main.async {
             guard let host = self.bridge?.viewController, host.viewIfLoaded?.window != nil,
@@ -35,6 +42,23 @@ private final class DetailsController: UITableViewController {
     var rows: [JSObject] = []
     var finish: ((Int?) -> Void)?
 
+    deinit {
+        if let callback = finish {
+            finish = nil
+            DispatchQueue.main.async { callback(nil) }
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || navigationController?.isBeingDismissed == true || presentingViewController == nil {
+            if let callback = finish {
+                finish = nil
+                callback(nil)
+            }
+        }
+    }
+
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { rows.count }
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let row = rows[indexPath.row]
@@ -50,6 +74,10 @@ private final class DetailsController: UITableViewController {
     private func close(_ index: Int?) {
         guard let callback = finish else { return }
         finish = nil
-        dismiss(animated: true) { callback(index) }
+        if presentingViewController != nil || navigationController?.presentingViewController != nil {
+            dismiss(animated: true) { callback(index) }
+        } else {
+            callback(index)
+        }
     }
 }

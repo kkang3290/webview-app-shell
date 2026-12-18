@@ -46,6 +46,10 @@ public final class ShellPagesPlugin extends Plugin {
             items.add(item);
         }
         Activity host = getActivity();
+        if (host == null || host.isDestroyed() || host.isFinishing()) {
+            call.reject("页面暂不可用", "BUSY");
+            return;
+        }
         host.runOnUiThread(() -> {
             if (host.isDestroyed() || host.isFinishing() || active != null) {
                 call.reject("页面暂不可用", "BUSY");

@@ -1,19 +1,21 @@
 package org.appshell.kit.files;
 
-import java.io.DataInputStream;
-import java.io.FileInputStream;
-import android.util.Base64;
+import android.app.Activity;
 import android.content.Intent;
 import android.net.Uri;
+import android.util.Base64;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import org.json.JSONArray;
 
 @CapacitorPlugin(name = "LocalFiles")
@@ -58,12 +60,16 @@ public final class LocalFilesPlugin extends Plugin {
     @PluginMethod public void read(PluginCall call) {
         try {
             File file = file(call.getString("name", ""));
-            if (!file.isFile() || file.length() > LIMIT) throw new IOException();
-            byte[] bytes = new byte[(int) file.length()];
-            try (DataInputStream input = new DataInputStream(new FileInputStream(file))) {
-                input.readFully(bytes);
+            if (!file.isFile()) throw new IOException();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (InputStream input = new FileInputStream(file)) {
+                byte[] buffer = new byte[8192];
+                for (int count; (count = input.read(buffer)) != -1; ) {
+                    if (out.size() + count > LIMIT) throw new IOException();
+                    out.write(buffer, 0, count);
+                }
             }
-            call.resolve(new JSObject().put("data", Base64.encodeToString(bytes, Base64.NO_WRAP)));
+            call.resolve(new JSObject().put("data", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)));
         } catch (IOException error) { call.reject("Unable to read file", "FILE_ERROR"); }
     }
 
@@ -72,7 +78,12 @@ public final class LocalFilesPlugin extends Plugin {
             String[] names = directory().list();
             if (names == null) throw new IOException();
             JSONArray entries = new JSONArray();
-            for (String name : names) if (!name.startsWith(".") && file(name).isFile()) entries.put(name);
+            for (String name : names) {
+                if (name.startsWith(".")) continue;
+                try {
+                    if (file(name).isFile()) entries.put(name);
+                } catch (IOException ignored) { /* 跳过非法文件名或符号链接 */ }
+            }
             call.resolve(new JSObject().put("names", entries));
         } catch (IOException error) { call.reject("Unable to list files", "FILE_ERROR"); }
     }
@@ -86,12 +97,33 @@ public final class LocalFilesPlugin extends Plugin {
                 call.reject("不支持的文件类型", "UNSUPPORTED");
                 return;
             }
-            String mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(name.lastIndexOf('.') + 1));
+            String ext = name.substring(name.lastIndexOf('.') + 1);
+            String mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (mime == null) {
+                mime = switch (ext) {
+                    case "pdf" -> "application/pdf";
+                    case "txt" -> "text/plain";
+                    case "png" -> "image/png";
+                    case "jpg", "jpeg" -> "image/jpeg";
+                    case "webp" -> "image/webp";
+                    case "gif" -> "image/gif";
+                    default -> "application/octet-stream";
+                };
+            }
             Uri uri = FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", source);
             Intent intent = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            getActivity().runOnUiThread(() -> {
+            Activity host = getActivity();
+            if (host == null || host.isFinishing() || host.isDestroyed()) {
+                call.reject("没有可用的查看器", "UNAVAILABLE");
+                return;
+            }
+            host.runOnUiThread(() -> {
+                if (host.isFinishing() || host.isDestroyed()) {
+                    call.reject("没有可用的查看器", "UNAVAILABLE");
+                    return;
+                }
                 try {
-                    getActivity().startActivity(intent);
+                    host.startActivity(intent);
                     call.resolve(new JSObject().put("presented", true));
                 } catch (RuntimeException e) { call.reject("没有可用的查看器", "UNAVAILABLE", e); }
             });

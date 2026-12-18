@@ -24,7 +24,16 @@ public class ShellPhotosPlugin extends Plugin {
 
     @PluginMethod
     public void pick(PluginCall call) {
-        getActivity().runOnUiThread(() -> {
+        Activity host = getActivity();
+        if (host == null || host.isFinishing() || host.isDestroyed()) {
+            call.reject("没有可用的选图器", "UNAVAILABLE");
+            return;
+        }
+        host.runOnUiThread(() -> {
+            if (host.isFinishing() || host.isDestroyed()) {
+                call.reject("没有可用的选图器", "UNAVAILABLE");
+                return;
+            }
             if (busy) { call.reject("已有选择器打开", "BUSY"); return; }
             busy = true;
             Intent pick = Build.VERSION.SDK_INT >= 33 ? new Intent(MediaStore.ACTION_PICK_IMAGES)

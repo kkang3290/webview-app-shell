@@ -4,6 +4,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { randomUUID } = require('node:crypto')
 
+const MAX_BYTES = 512 * 1024 * 1024
 const active = state => state === 'running' || state === 'queued'
 const publicTask = ({ id, name, received, total, state, error }) => ({ id, name, received, total, state, error })
 const validName = name => typeof name === 'string' && /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$/.test(name) && !name.endsWith('.')
@@ -11,6 +12,31 @@ function validUrl(url) {
   if (typeof url !== 'string' || !URL.canParse(url)) return false
   const parsed = new URL(url)
   return parsed.protocol === 'https:' && !parsed.username && !parsed.password
+}
+
+function parseContentLength(header) {
+  if (header == null) return null
+  const trimmed = header.trim()
+  if (!/^\d+$/.test(trimmed)) return NaN
+  const value = Number(trimmed)
+  return Number.isSafeInteger(value) ? value : NaN
+}
+
+function publishFile(temp, target) {
+  try {
+    fs.linkSync(temp, target)
+    fs.unlinkSync(temp)
+    return
+  } catch (error) {
+    if (!['EPERM', 'EXDEV', 'ENOTSUP'].includes(error.code)) throw error
+  }
+  try {
+    fs.copyFileSync(temp, target, fs.constants.COPYFILE_EXCL)
+  } catch (error) {
+    if (error.code !== 'EEXIST') fs.rmSync(target, { force: true })
+    throw error
+  }
+  fs.unlinkSync(temp)
 }
 
 function restore(file) {
@@ -63,21 +89,35 @@ function createQueue(userData, request = fetch) {
     const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get('content-range'))
     const append = res.status === 206
     const encoding = res.headers.get('content-encoding')
-    if ((encoding && encoding !== 'identity') || !res.body || (append
+    const hasLength = res.headers.has('content-length')
+    const contentLength = hasLength ? parseContentLength(res.headers.get('content-length')) : null
+    if ((encoding && encoding !== 'identity') || !res.body || Number.isNaN(contentLength) || (append
       ? !offset || !range || +range[1] !== offset || +range[2] + 1 !== +range[3] || +range[3] <= offset ||
+        (contentLength != null && contentLength !== +range[3] - offset) ||
         (validator && validator !== row.validator) || (row.total != null && row.total !== +range[3])
       : res.status !== 200)) {
       await res.body?.cancel()
       throw new Error(append ? 'INVALID_RANGE' : 'HTTP_ERROR')
     }
+    const expectedTotal = append ? +range[3] : contentLength
+    if ((expectedTotal != null && expectedTotal > MAX_BYTES) || (append && offset > MAX_BYTES)) {
+      await res.body?.cancel()
+      throw new Error('TOO_LARGE')
+    }
+    signal.throwIfAborted()
     const stream = await fs.promises.open(temp, append ? 'a' : 'w', 0o600)
     try {
-      row.total = append ? +range[3] : res.headers.has('content-length') ? +res.headers.get('content-length') : null
+      signal.throwIfAborted()
+      row.total = expectedTotal
       row.validator = append ? row.validator : validator
       row.received = append ? offset : 0
       persist(row)
       for await (const bytes of res.body) {
         signal.throwIfAborted()
+        if (row.received + bytes.length > MAX_BYTES) {
+          await res.body.cancel()
+          throw new Error('TOO_LARGE')
+        }
         await stream.writeFile(bytes)
         row.received += bytes.length
       }
@@ -85,8 +125,7 @@ function createQueue(userData, request = fetch) {
       await stream.sync()
     } finally { await stream.close() }
     signal.throwIfAborted()
-    fs.linkSync(temp, targets(row))
-    fs.unlinkSync(temp)
+    publishFile(temp, targets(row))
     row.state = 'completed'
     row.total = row.received
     delete row.url
@@ -101,7 +140,7 @@ function createQueue(userData, request = fetch) {
       if (!row.controller.signal.aborted) {
         row.state = 'failed'
         row.error = error.code === 'EEXIST' ? 'ALREADY_EXISTS'
-          : ['INVALID_RANGE', 'INCOMPLETE', 'HTTP_ERROR', 'FILE_ERROR'].includes(error.message) ? error.message : 'DOWNLOAD_ERROR'
+          : ['INVALID_RANGE', 'INCOMPLETE', 'HTTP_ERROR', 'FILE_ERROR', 'TOO_LARGE'].includes(error.message) ? error.message : 'DOWNLOAD_ERROR'
       }
     }).finally(() => {
       delete row.controller

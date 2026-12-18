@@ -19,6 +19,7 @@ private struct DownloadRow: Codable {
 
 final class DownloadQueue: NSObject, URLSessionDownloadDelegate {
     static let shared = DownloadQueue()
+    private let maxBytes: Int64 = 512 * 1024 * 1024
     private let identifier = (Bundle.main.bundleIdentifier ?? "appshell") + ".shell-downloads"
     private let queue: OperationQueue = {
         let operations = OperationQueue()
@@ -201,9 +202,25 @@ final class DownloadQueue: NSObject, URLSessionDownloadDelegate {
         return row
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
                     totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
         guard var row = record(downloadTask) else { return }
+        if totalBytesWritten > maxBytes || (totalBytesExpectedToWrite > 0 && totalBytesExpectedToWrite > maxBytes) {
+            row.state = "failed"
+            row.error = "TOO_LARGE"
+            row.taskID = nil
+            tasks.removeValue(forKey: row.id)
+            try? persist(row)
+            downloadTask.cancel()
+            return
+        }
         row.state = "running"
         row.received = totalBytesWritten
         row.total = totalBytesExpectedToWrite >= 0 ? totalBytesExpectedToWrite : nil
@@ -219,22 +236,44 @@ final class DownloadQueue: NSObject, URLSessionDownloadDelegate {
         }
         row.state = "failed"
         guard let response = downloadTask.response as? HTTPURLResponse,
-              response.url?.scheme == "https", [200, 206].contains(response.statusCode) else {
+              response.url?.scheme?.lowercased() == "https",
+              let expectedHost = row.url?.host?.lowercased(),
+              response.url?.host?.lowercased() == expectedHost,
+              [200, 206].contains(response.statusCode) else {
             row.error = "HTTP_ERROR"
             return
         }
         do {
-            let size = try location.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            let length = response.value(forHTTPHeaderField: "Content-Length").flatMap { Int64($0) } ?? -1
+            let size = Int64(try location.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+            let rawLength = response.value(forHTTPHeaderField: "Content-Length")?.trimmingCharacters(in: .whitespaces)
+            let length: Int64
+            if let rawLength {
+                guard let parsed = Int64(rawLength), parsed >= 0 else {
+                    row.error = "HTTP_ERROR"
+                    return
+                }
+                length = parsed
+            } else {
+                length = -1
+            }
+            let range = response.value(forHTTPHeaderField: "Content-Range")
+            let rangeTotal = range.flatMap { header -> Int64? in
+                guard header.hasPrefix("bytes ") else { return nil }
+                let parts = header.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
+                return parts.count == 2 ? Int64(parts[1]) : nil
+            }
+            if size > maxBytes || length > maxBytes || (rangeTotal != nil && rangeTotal! > maxBytes) {
+                row.error = "TOO_LARGE"
+                return
+            }
             let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
             guard encoding == "identity",
-                  DownloadPolicy.complete(status: response.statusCode, size: Int64(size), length: length,
-                                          range: response.value(forHTTPHeaderField: "Content-Range")) else {
+                  DownloadPolicy.complete(status: response.statusCode, size: size, length: length, range: range) else {
                 row.error = response.statusCode == 206 ? "INVALID_RANGE" : "INCOMPLETE"
                 return
             }
             try FileManager.default.moveItem(at: location, to: destination)
-            row.received = Int64(size)
+            row.received = size
             row.total = row.received
             row.state = "completed"
             row.url = nil

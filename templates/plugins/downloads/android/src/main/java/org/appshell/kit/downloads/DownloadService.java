@@ -6,6 +6,7 @@ import android.os.Handler;
 import android.os.Looper;
 import com.getcapacitor.JSObject;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -13,8 +14,10 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class DownloadService extends JobService {
+    private static final long MAX_BYTES = 512L * 1024 * 1024;
     private final Map<Integer, Transfer> running = new HashMap<>();
     private final Handler main = new Handler(Looper.getMainLooper());
 
@@ -28,10 +31,48 @@ public final class DownloadService extends JobService {
     @Override public boolean onStopJob(JobParameters params) {
         Transfer task = running.remove(params.getJobId());
         if (task == null) return false;
-        synchronized (DownloadStore.class) { task.stopped = true; }
+        synchronized (DownloadStore.class) {
+            task.stopped = true;
+            AtomicBoolean token = task.cancelled;
+            if (token != null) token.set(true);
+        }
         HttpURLConnection connection = task.connection;
         if (connection != null) new Thread(connection::disconnect).start();
         return true;
+    }
+
+    private static void publishFile(File temp, File target) throws IOException {
+        try {
+            android.system.Os.link(temp.getPath(), target.getPath());
+            temp.delete();
+            return;
+        } catch (android.system.ErrnoException e) {
+            if (e.errno == android.system.OsConstants.EEXIST) {
+                throw new IllegalStateException("ALREADY_EXISTS");
+            }
+            if (e.errno != android.system.OsConstants.EPERM
+                && e.errno != android.system.OsConstants.EXDEV
+                && e.errno != android.system.OsConstants.ENOTSUP
+                && e.errno != android.system.OsConstants.EOPNOTSUPP
+                && e.errno != android.system.OsConstants.EACCES) {
+                throw new IOException("Link failed", e);
+            }
+        }
+        if (target.exists()) throw new IllegalStateException("ALREADY_EXISTS");
+        if (temp.renameTo(target)) return;
+        File copy = File.createTempFile(".publish-", ".tmp", target.getParentFile());
+        try {
+            try (InputStream in = new FileInputStream(temp); FileOutputStream out = new FileOutputStream(copy)) {
+                byte[] buf = new byte[65536];
+                for (int n; (n = in.read(buf)) != -1; ) out.write(buf, 0, n);
+                out.getFD().sync();
+            }
+            if (target.exists()) throw new IllegalStateException("ALREADY_EXISTS");
+            if (!copy.renameTo(target)) throw new IOException("Rename failed");
+        } finally {
+            copy.delete();
+        }
+        temp.delete();
     }
 
     private final class Transfer implements Runnable {
@@ -39,6 +80,7 @@ public final class DownloadService extends JobService {
         final String id;
         volatile HttpURLConnection connection;
         volatile boolean stopped;
+        volatile AtomicBoolean cancelled;
 
         Transfer(JobParameters params) {
             this.params = params;
@@ -71,6 +113,7 @@ public final class DownloadService extends JobService {
                     } catch (Exception ignored) { retry = true; }
                 }
             } finally {
+                DownloadStore.releaseToken(id, cancelled);
                 if (connection != null) connection.disconnect();
                 boolean reschedule = retry;
                 main.post(() -> {
@@ -84,8 +127,11 @@ public final class DownloadService extends JobService {
             File temp;
             long offset;
             String validator;
+            AtomicBoolean token;
             synchronized (DownloadStore.class) {
                 if (!valid()) return;
+                token = DownloadStore.registerToken(id);
+                cancelled = token;
                 row = DownloadStore.get(DownloadService.this, id);
                 temp = DownloadStore.part(DownloadService.this, row);
                 validator = row.optString("validator");
@@ -109,45 +155,48 @@ public final class DownloadService extends JobService {
             if (encoding != null && !"identity".equalsIgnoreCase(encoding)) throw new IllegalStateException("HTTP_ERROR");
             String tag = connection.getHeaderField("ETag");
             if (tag == null || tag.startsWith("W/")) tag = connection.getHeaderField("Last-Modified");
-            long total = RangePolicy.total(status, connection.getHeaderField("Content-Range"), offset, connection.getContentLengthLong());
+            long contentLength = connection.getContentLengthLong();
+            long total = RangePolicy.total(status, connection.getHeaderField("Content-Range"), offset, contentLength);
             boolean append = status == 206;
             if (append && ((tag != null && !tag.equals(validator)) || (row.has("total") && total != row.optLong("total")))) {
                 throw new IllegalArgumentException();
             }
+            if (total > MAX_BYTES || contentLength > MAX_BYTES || (append && offset > MAX_BYTES)) {
+                throw new IllegalStateException("TOO_LARGE");
+            }
             try (InputStream input = connection.getInputStream()) {
                 FileOutputStream stream;
                 synchronized (DownloadStore.class) {
-                    if (!valid()) return;
+                    if (!valid() || token.get()) return;
                     stream = new FileOutputStream(temp, append);
                 }
                 try (FileOutputStream output = stream) {
                     synchronized (DownloadStore.class) {
-                        if (!valid()) return;
+                        if (!valid() || token.get()) return;
                         if (total >= 0) row.put("total", total); else row.remove("total");
                         if (!append) row.put("validator", tag == null ? "" : tag);
                         DownloadStore.save(DownloadService.this, row);
                     }
+                    long written = append ? offset : 0;
                     byte[] buffer = new byte[65536];
                     for (int count; (count = input.read(buffer)) != -1;) {
-                        synchronized (DownloadStore.class) {
-                            if (!valid()) return;
-                            output.write(buffer, 0, count);
-                        }
+                        if (stopped || token.get()) return;
+                        written += count;
+                        if (written > MAX_BYTES) throw new IllegalStateException("TOO_LARGE");
+                        output.write(buffer, 0, count);
                     }
+                    if (stopped || token.get()) return;
                     output.getFD().sync();
                 }
             }
             synchronized (DownloadStore.class) {
-                if (!valid()) return;
+                if (!valid() || token.get()) return;
+                if (temp.length() > MAX_BYTES) throw new IllegalStateException("TOO_LARGE");
                 if (total >= 0 && temp.length() != total) throw new IOException("incomplete");
                 File target = DownloadStore.target(DownloadService.this, row.optString("name"));
-                if (!target.getParentFile().mkdirs() && !target.getParentFile().isDirectory()) throw new IOException();
-                try { android.system.Os.link(temp.getPath(), target.getPath()); }
-                catch (android.system.ErrnoException e) {
-                    if (e.errno == android.system.OsConstants.EEXIST) throw new IllegalStateException("ALREADY_EXISTS");
-                    throw e;
-                }
-                temp.delete();
+                File parent = target.getParentFile();
+                if (parent != null && !parent.mkdirs() && !parent.isDirectory()) throw new IOException();
+                publishFile(temp, target);
                 row.put("total", target.length()).put("state", "completed");
                 row.remove("url");
                 DownloadStore.save(DownloadService.this, row);

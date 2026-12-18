@@ -1,6 +1,7 @@
 package org.appshell.kit.scanner;
 
 import android.Manifest;
+import android.app.Activity;
 import android.content.Intent;
 import androidx.activity.result.ActivityResult;
 import com.getcapacitor.JSObject;
@@ -23,7 +24,16 @@ public class ShellScannerPlugin extends Plugin {
 
     @PluginMethod
     public void scan(PluginCall call) {
-        getActivity().runOnUiThread(() -> {
+        Activity host = getActivity();
+        if (host == null || host.isFinishing() || host.isDestroyed()) {
+            call.reject("无法打开扫码界面", "UNAVAILABLE");
+            return;
+        }
+        host.runOnUiThread(() -> {
+            if (host.isFinishing() || host.isDestroyed()) {
+                call.reject("无法打开扫码界面", "UNAVAILABLE");
+                return;
+            }
             if (busy) { call.reject("扫码进行中", "BUSY"); return; }
             busy = true;
             if (getPermissionState("camera") == PermissionState.GRANTED) authorized(call);
@@ -36,6 +46,12 @@ public class ShellScannerPlugin extends Plugin {
         if (getPermissionState("camera") != PermissionState.GRANTED) {
             busy = false;
             call.reject("未允许使用相机", "PERMISSION_DENIED");
+            return;
+        }
+        Activity host = getActivity();
+        if (host == null || host.isFinishing() || host.isDestroyed()) {
+            busy = false;
+            call.reject("无法打开扫码界面", "UNAVAILABLE");
             return;
         }
         try {

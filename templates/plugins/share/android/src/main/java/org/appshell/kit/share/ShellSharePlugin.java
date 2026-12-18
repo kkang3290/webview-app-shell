@@ -1,5 +1,6 @@
 package org.appshell.kit.share;
 
+import android.app.Activity;
 import android.content.ClipData;
 import android.content.Intent;
 import android.net.Uri;
@@ -14,6 +15,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 
 @CapacitorPlugin(name = "ShellShare")
 public class ShellSharePlugin extends Plugin {
@@ -25,6 +27,7 @@ public class ShellSharePlugin extends Plugin {
         Intent send = new Intent(Intent.ACTION_SEND);
         File image = null;
         try {
+            if (title != null && title.length() > 256) throw new IllegalArgumentException("分享标题过长");
             String text = ShareContent.text(call.getString("text"), call.getString("url"));
             if (text.isEmpty() && data == null) throw new IllegalArgumentException();
             if (title != null) send.putExtra(Intent.EXTRA_SUBJECT, title);
@@ -51,9 +54,20 @@ public class ShellSharePlugin extends Plugin {
         }
 
         File attachment = image;
-        getActivity().runOnUiThread(() -> {
+        Activity host = getActivity();
+        if (host == null || host.isFinishing() || host.isDestroyed()) {
+            if (attachment != null) attachment.delete();
+            call.reject("无法打开系统分享", "UNAVAILABLE");
+            return;
+        }
+        host.runOnUiThread(() -> {
+            if (host.isFinishing() || host.isDestroyed()) {
+                if (attachment != null) attachment.delete();
+                call.reject("无法打开系统分享", "UNAVAILABLE");
+                return;
+            }
             try {
-                getActivity().startActivity(Intent.createChooser(send, title));
+                host.startActivity(Intent.createChooser(send, title));
                 call.resolve(new JSObject().put("presented", true));
             } catch (RuntimeException e) {
                 if (attachment != null) attachment.delete();
@@ -75,10 +89,14 @@ public class ShellSharePlugin extends Plugin {
 
 final class ShareContent {
     static String text(String text, String url) {
+        if (text != null && text.getBytes(StandardCharsets.UTF_8).length > 65536) {
+            throw new IllegalArgumentException("分享文本过长");
+        }
         String message = text == null ? "" : text;
         if (url == null) return message;
         URI uri = URI.create(url);
-        if (uri.getHost() == null || !("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))) {
+        if (uri.getHost() == null || uri.getUserInfo() != null
+            || !("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))) {
             throw new IllegalArgumentException("需要 HTTP 或 HTTPS 链接");
         }
         return message.isEmpty() ? url : message + "\n" + url;

@@ -13,8 +13,13 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.security.InvalidAlgorithmParameterException;
 import java.security.KeyStore;
+import java.security.KeyStoreException;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.NoSuchProviderException;
+import java.security.ProviderException;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import org.json.JSONObject;
@@ -24,25 +29,51 @@ public final class SecureStoragePlugin extends Plugin {
     private static final String STORE = "AndroidKeyStore";
     private static final String ALIAS = "org.appshell.secure.v1";
 
+    private static final class KeystoreUnavailableException extends Exception {
+        KeystoreUnavailableException(Throwable cause) { super(cause); }
+    }
+
+    private static boolean keystoreAvailable() {
+        try {
+            KeyStore store = KeyStore.getInstance(STORE);
+            store.load(null);
+            KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, STORE);
+            return true;
+        } catch (Exception error) {
+            return false;
+        }
+    }
+
     private static SecretKey key(boolean create) throws Exception {
-        KeyStore store = KeyStore.getInstance(STORE);
-        store.load(null);
-        if (store.containsAlias(ALIAS)) return (SecretKey) store.getKey(ALIAS, null);
-        if (!create) throw new IOException();
-        KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, STORE);
-        generator.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256).build());
-        return generator.generateKey();
+        KeyStore store;
+        try {
+            store = KeyStore.getInstance(STORE);
+            store.load(null);
+        } catch (KeyStoreException | NoSuchAlgorithmException | ProviderException e) {
+            throw new KeystoreUnavailableException(e);
+        }
+        if (store.containsAlias(ALIAS)) {
+            SecretKey existing = (SecretKey) store.getKey(ALIAS, null);
+            if (existing == null) throw new IOException("Key missing");
+            return existing;
+        }
+        if (!create) throw new IOException("Key missing");
+        try {
+            KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, STORE);
+            generator.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256).build());
+            return generator.generateKey();
+        } catch (NoSuchAlgorithmException | NoSuchProviderException | InvalidAlgorithmParameterException | ProviderException e) {
+            throw new KeystoreUnavailableException(e);
+        }
     }
 
     private void perform(PluginCall call, String action) {
         execute(() -> {
             synchronized (SecureStoragePlugin.class) {
                 if ("isAvailable".equals(action)) {
-                    boolean available;
-                    try { available = key(true) != null; } catch (Exception error) { available = false; }
-                    call.resolve(new JSObject().put("available", available));
+                    call.resolve(new JSObject().put("available", keystoreAvailable()));
                     return;
                 }
                 String name = call.getString("key");
@@ -61,6 +92,10 @@ public final class SecureStoragePlugin extends Plugin {
                         if (path.exists()) throw new IOException();
                     } else if ("get".equals(action)) {
                         if (!path.exists() && !new File(path.getPath() + ".bak").exists()) {
+                            if (!keystoreAvailable()) {
+                                call.reject("安全存储不可用", "UNAVAILABLE");
+                                return;
+                            }
                             call.resolve(new JSObject().put("value", JSONObject.NULL));
                             return;
                         }
@@ -78,7 +113,11 @@ public final class SecureStoragePlugin extends Plugin {
                         catch (Exception error) { file.failWrite(out); throw error; }
                     }
                     call.resolve();
-                } catch (Exception error) { call.reject("安全存储操作失败", "STORAGE_ERROR"); }
+                } catch (KeystoreUnavailableException error) {
+                    call.reject("安全存储不可用", "UNAVAILABLE");
+                } catch (Exception error) {
+                    call.reject("安全存储操作失败", "STORAGE_ERROR");
+                }
             }
         });
     }

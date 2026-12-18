@@ -43,11 +43,43 @@ private final class ShellCodeReader: UIViewController, AVCaptureMetadataOutputOb
     var finished: ((String?, String?, String) -> Void)?
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "appshell.scan")
+    private let stateLock = NSLock()
+    private var stopped = false
     private lazy var preview = AVCaptureVideoPreviewLayer(session: session)
     private let formats: [AVMetadataObject.ObjectType: String] = [
         .qr: "QR_CODE", .code128: "CODE_128", .code39: "CODE_39", .ean8: "EAN_8", .ean13: "EAN_13",
         .upce: "UPC_E", .aztec: "AZTEC", .dataMatrix: "DATA_MATRIX", .pdf417: "PDF_417",
     ]
+
+    private func markStopped() {
+        stateLock.lock()
+        stopped = true
+        stateLock.unlock()
+    }
+
+    private func isStopped() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return stopped
+    }
+
+    deinit {
+        markStopped()
+        NotificationCenter.default.removeObserver(self)
+        let session = self.session
+        queue.async { if session.isRunning { session.stopRunning() } }
+        if let callback = finished {
+            finished = nil
+            DispatchQueue.main.async { callback(nil, nil, "CANCELLED") }
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || presentingViewController == nil {
+            cleanupAndDeliver(code: "CANCELLED")
+        }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -87,8 +119,10 @@ private final class ShellCodeReader: UIViewController, AVCaptureMetadataOutputOb
     }
 
     func start(_ camera: AVCaptureDevice) {
+        guard !isStopped() else { return }
         NotificationCenter.default.addObserver(self, selector: #selector(failed), name: .AVCaptureSessionRuntimeError, object: session)
         queue.async {
+            guard !self.isStopped() else { return }
             let output = AVCaptureMetadataOutput()
             guard let input = try? AVCaptureDeviceInput(device: camera), self.session.canAddInput(input)
             else { return self.failOnMain() }
@@ -99,6 +133,7 @@ private final class ShellCodeReader: UIViewController, AVCaptureMetadataOutputOb
             let supported = output.availableMetadataObjectTypes.filter { self.formats[$0] != nil }
             guard !supported.isEmpty else { return self.failOnMain() }
             output.metadataObjectTypes = supported
+            guard !self.isStopped() else { return }
             self.session.startRunning()
             DispatchQueue.main.async { self.view.setNeedsLayout() }
         }
@@ -117,11 +152,27 @@ private final class ShellCodeReader: UIViewController, AVCaptureMetadataOutputOb
         }
     }
 
+    private func cleanupAndDeliver(_ value: String? = nil, _ format: String? = nil, code: String = "") {
+        guard let callback = finished else { return }
+        finished = nil
+        markStopped()
+        NotificationCenter.default.removeObserver(self)
+        let session = self.session
+        queue.async { if session.isRunning { session.stopRunning() } }
+        callback(value, format, code)
+    }
+
     private func finish(_ value: String? = nil, _ format: String? = nil, code: String = "") {
         guard let callback = finished else { return }
         finished = nil
+        markStopped()
         NotificationCenter.default.removeObserver(self)
-        queue.async { self.session.stopRunning() }
-        dismiss(animated: true) { callback(value, format, code) }
+        let session = self.session
+        queue.async { if session.isRunning { session.stopRunning() } }
+        if presentingViewController != nil {
+            dismiss(animated: true) { callback(value, format, code) }
+        } else {
+            callback(value, format, code)
+        }
     }
 }

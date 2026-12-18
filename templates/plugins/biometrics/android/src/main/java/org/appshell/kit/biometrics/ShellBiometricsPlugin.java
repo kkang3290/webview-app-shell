@@ -3,6 +3,7 @@ package org.appshell.kit.biometrics;
 import androidx.biometric.BiometricManager;
 import androidx.biometric.BiometricPrompt;
 import androidx.core.content.ContextCompat;
+import androidx.fragment.app.FragmentActivity;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -30,7 +31,16 @@ public class ShellBiometricsPlugin extends Plugin {
             call.reject("请提供验证原因", "INVALID_ARGUMENT");
             return;
         }
-        getActivity().runOnUiThread(() -> {
+        FragmentActivity host = getActivity();
+        if (host == null || host.isFinishing() || host.isDestroyed()) {
+            call.reject("生物识别不可用", "UNAVAILABLE");
+            return;
+        }
+        host.runOnUiThread(() -> {
+            if (host.isFinishing() || host.isDestroyed()) {
+                call.reject("生物识别不可用", "UNAVAILABLE");
+                return;
+            }
             if (current != null) { call.reject("已有验证进行中", "BUSY"); return; }
             if (!available()) { call.reject("生物识别不可用", "UNAVAILABLE"); return; }
             BiometricPrompt.AuthenticationCallback callback = new BiometricPrompt.AuthenticationCallback() {
@@ -53,7 +63,7 @@ public class ShellBiometricsPlugin extends Plugin {
                 }
             };
             try {
-                current = new BiometricPrompt(getActivity(), ContextCompat.getMainExecutor(getContext()), callback);
+                current = new BiometricPrompt(host, ContextCompat.getMainExecutor(getContext()), callback);
                 current.authenticate(new BiometricPrompt.PromptInfo.Builder()
                     .setTitle(reason).setAllowedAuthenticators(POLICY).setNegativeButtonText("取消").build());
             } catch (RuntimeException e) {

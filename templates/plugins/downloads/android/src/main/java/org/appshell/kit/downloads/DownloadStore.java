@@ -4,20 +4,67 @@ import android.app.job.JobInfo;
 import android.app.job.JobScheduler;
 import android.content.ComponentName;
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.os.PersistableBundle;
+import android.util.AtomicFile;
 import com.getcapacitor.JSObject;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 // 每次重新入队使用新的 jobId。暂停或取消后的旧网络回调不得再改写文件。
 final class DownloadStore {
-    private static SharedPreferences records(Context ctx) {
-        return ctx.getSharedPreferences("appshell-downloads", Context.MODE_PRIVATE);
+    private static final String UUID_PATTERN = "[a-f0-9-]{36}";
+    private static final ConcurrentHashMap<String, AtomicBoolean> tokens = new ConcurrentHashMap<>();
+
+    static AtomicBoolean registerToken(String id) {
+        AtomicBoolean token = new AtomicBoolean(false);
+        AtomicBoolean previous = tokens.put(id, token);
+        if (previous != null) previous.set(true);
+        return token;
+    }
+
+    static void invalidate(String id) {
+        if (id == null) return;
+        AtomicBoolean previous = tokens.remove(id);
+        if (previous != null) previous.set(true);
+    }
+
+    static void releaseToken(String id, AtomicBoolean token) {
+        if (id != null && token != null) tokens.remove(id, token);
+    }
+
+    private static File recordsDir(Context ctx) throws IOException {
+        File dir = new File(ctx.getNoBackupFilesDir(), "appshell-downloads");
+        if (!dir.mkdirs() && !dir.isDirectory()) throw new IOException();
+        return dir;
+    }
+
+    private static File recordFile(Context ctx, String id) throws IOException {
+        if (id == null || !id.matches(UUID_PATTERN)) throw new IllegalArgumentException("NOT_FOUND");
+        return new File(recordsDir(ctx), id + ".json");
+    }
+
+    private static List<String> allIds(Context ctx) throws IOException {
+        File[] files = recordsDir(ctx).listFiles();
+        List<String> ids = new ArrayList<>();
+        if (files == null) return ids;
+        for (File f : files) {
+            String name = f.getName();
+            if (f.isFile() && name.endsWith(".json")) {
+                String id = name.substring(0, name.length() - 5);
+                if (id.matches(UUID_PATTERN)) ids.add(id);
+            }
+        }
+        return ids;
     }
 
     static File part(Context ctx, JSObject row) {
@@ -29,13 +76,24 @@ final class DownloadStore {
     }
 
     static synchronized void save(Context ctx, JSObject row) throws IOException {
-        if (!records(ctx).edit().putString(row.optString("id"), row.toString()).commit()) throw new IOException();
+        AtomicFile atomic = new AtomicFile(recordFile(ctx, row.optString("id")));
+        FileOutputStream out = atomic.startWrite();
+        try {
+            out.write(row.toString().getBytes(StandardCharsets.UTF_8));
+            atomic.finishWrite(out);
+        } catch (IOException | RuntimeException e) {
+            atomic.failWrite(out);
+            throw e instanceof IOException ? (IOException) e : new IOException(e);
+        }
     }
 
     static JSObject get(Context ctx, String id) throws Exception {
-        String data = records(ctx).getString(id, null);
-        if (data == null) throw new IllegalArgumentException("NOT_FOUND");
-        return new JSObject(data);
+        File file = recordFile(ctx, id);
+        if (!file.exists() && !new File(file.getPath() + ".bak").exists()) {
+            throw new IllegalArgumentException("NOT_FOUND");
+        }
+        byte[] bytes = new AtomicFile(file).readFully();
+        return new JSObject(new String(bytes, StandardCharsets.UTF_8));
     }
 
     static boolean active(JSObject row) {
@@ -51,7 +109,13 @@ final class DownloadStore {
     }
 
     private static void schedule(Context ctx, JSObject row) throws IOException {
+        invalidate(row.optString("id"));
         JobScheduler scheduler = ctx.getSystemService(JobScheduler.class);
+        if (scheduler == null) {
+            row.put("state", "failed").put("error", "SCHEDULING_FAILED");
+            save(ctx, row);
+            return;
+        }
         int number;
         do { number = UUID.randomUUID().hashCode() & 0x7fffffff; } while (scheduler.getPendingJob(number) != null);
         PersistableBundle extras = new PersistableBundle();
@@ -70,7 +134,10 @@ final class DownloadStore {
 
     static synchronized void restore(Context ctx) {
         JobScheduler scheduler = ctx.getSystemService(JobScheduler.class);
-        for (String id : records(ctx).getAll().keySet()) {
+        if (scheduler == null) return;
+        List<String> ids;
+        try { ids = allIds(ctx); } catch (IOException ignored) { return; }
+        for (String id : ids) {
             try {
                 JSObject row = get(ctx, id);
                 if (active(row) && scheduler.getPendingJob(row.optInt("jobId")) == null) schedule(ctx, row);
@@ -81,7 +148,9 @@ final class DownloadStore {
     static synchronized JSObject perform(Context ctx, String action, JSObject data) throws Exception {
         if ("list".equals(action)) {
             JSONArray tasks = new JSONArray();
-            for (String id : records(ctx).getAll().keySet()) tasks.put(view(ctx, get(ctx, id)));
+            for (String id : allIds(ctx)) {
+                try { tasks.put(view(ctx, get(ctx, id))); } catch (Exception ignored) {}
+            }
             return new JSObject().put("tasks", tasks);
         }
         if ("enqueue".equals(action)) {
@@ -94,11 +163,15 @@ final class DownloadStore {
                 throw new IllegalArgumentException("INVALID_ARGUMENT");
             }
             if (target(ctx, name).exists()) throw new IllegalArgumentException("ALREADY_EXISTS");
-            for (String id : records(ctx).getAll().keySet()) {
-                JSObject row = get(ctx, id);
-                if (name.equals(row.optString("name")) && !row.optString("state").matches("completed|cancelled")) {
-                    throw new IllegalArgumentException("ALREADY_EXISTS");
-                }
+            for (String id : allIds(ctx)) {
+                try {
+                    JSObject row = get(ctx, id);
+                    if (name.equals(row.optString("name")) && !row.optString("state").matches("completed|cancelled")) {
+                        throw new IllegalArgumentException("ALREADY_EXISTS");
+                    }
+                } catch (IllegalArgumentException e) {
+                    if ("ALREADY_EXISTS".equals(e.getMessage())) throw e;
+                } catch (Exception ignored) {}
             }
             JSObject row = new JSObject().put("id", UUID.randomUUID().toString()).put("name", name).put("url", uri.toString());
             schedule(ctx, row);
@@ -112,7 +185,11 @@ final class DownloadStore {
             case "cancel":
                 boolean pause = "pause".equals(action);
                 if (pause ? !active(row) : state.matches("completed|cancelled")) throw new IllegalArgumentException("INVALID_STATE");
-                if (active(row)) ctx.getSystemService(JobScheduler.class).cancel(row.optInt("jobId"));
+                invalidate(row.optString("id"));
+                if (active(row)) {
+                    JobScheduler scheduler = ctx.getSystemService(JobScheduler.class);
+                    if (scheduler != null) scheduler.cancel(row.optInt("jobId"));
+                }
                 row.put("state", pause ? "paused" : "cancelled");
                 if (!pause) {
                     part(ctx, row).delete();
@@ -123,12 +200,14 @@ final class DownloadStore {
                 break;
             case "resume":
                 if (!state.matches("paused|failed")) throw new IllegalArgumentException("INVALID_STATE");
+                row.put("failures", 0);
                 schedule(ctx, row);
                 break;
             case "remove":
                 if (!state.matches("failed|completed|cancelled")) throw new IllegalArgumentException("INVALID_STATE");
+                invalidate(row.optString("id"));
                 part(ctx, row).delete();
-                records(ctx).edit().remove(row.optString("id")).commit();
+                new AtomicFile(recordFile(ctx, row.optString("id"))).delete();
                 return new JSObject();
             default: throw new IllegalArgumentException("INVALID_ARGUMENT");
         }

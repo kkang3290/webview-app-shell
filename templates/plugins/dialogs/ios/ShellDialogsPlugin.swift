@@ -17,7 +17,22 @@ final class ShellDialogsPlugin: CAPPlugin, CAPBridgedPlugin {
         let title = call.getString("title") ?? ""
         let message = call.getString("message") ?? ""
         let cancel = call.getString("cancel") ?? "取消"
-        let choices = kind == "choose" ? call.getArray("choices", String.self) ?? [] : [call.getString("ok") ?? "确定"]
+        let choices: [String]
+        if kind == "choose" {
+            guard let rawChoices = call.getArray("choices"), (1...6).contains(rawChoices.count) else {
+                return call.reject("对话框参数无效", "INVALID_ARGUMENT")
+            }
+            var parsed: [String] = []
+            for item in rawChoices {
+                guard let label = item as? String else {
+                    return call.reject("对话框参数无效", "INVALID_ARGUMENT")
+                }
+                parsed.append(label)
+            }
+            choices = parsed
+        } else {
+            choices = [call.getString("ok") ?? "确定"]
+        }
         func valid(_ text: String, _ max: Int) -> Bool {
             !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf16.count <= max
         }

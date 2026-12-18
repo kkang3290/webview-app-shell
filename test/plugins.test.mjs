@@ -23,7 +23,7 @@ function project(t) {
     platforms: { desktop: {} } }
   function write(file, data) {
     fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true })
-    fs.writeFileSync(path.join(root, file), typeof data === 'string' ? data : JSON.stringify(data))
+    fs.writeFileSync(path.join(root, file), typeof data === 'string' || Buffer.isBuffer(data) ? data : JSON.stringify(data))
   }
   write('plugins/echo/desktop/main.js', 'exports.echo = input => ({ reply: input.text.toUpperCase() })')
   const save = () => {
@@ -157,11 +157,15 @@ test('desktop build exposes declared methods through preload and persists storag
   await shell.clipboard.writeText('仅测试')
   assert.equal(await shell.clipboard.readText(), '仅测试')
   await assert.rejects(shell.photos.pick(), { code: 'CANCELLED' })
-  write('fixture.jpg', 'abc')
+  write('spoofed.jpg', 'abc')
+  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path.join(root, 'spoofed.jpg')] })
+  await assert.rejects(shell.photos.pick(), { code: 'UNSUPPORTED' })
+  const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00])
+  write('fixture.jpg', jpegBytes)
   dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path.join(root, 'fixture.jpg')] })
   const picked = await shell.photos.pick()
   assert.equal(picked.type, 'image/jpeg')
-  assert.equal(await picked.text(), 'abc')
+  assert.deepEqual(Buffer.from(await picked.arrayBuffer()), jpegBytes)
   fs.truncateSync(path.join(root, 'fixture.jpg'), 10485761)
   await assert.rejects(shell.photos.pick(), { code: 'TOO_LARGE' })
   assert.deepEqual(await shell.call('Echo.echo', { text: 'works' }), { reply: 'WORKS' })

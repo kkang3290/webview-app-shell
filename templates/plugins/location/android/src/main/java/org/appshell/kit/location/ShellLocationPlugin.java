@@ -39,9 +39,11 @@ public class ShellLocationPlugin extends Plugin {
         if (ms < 1000 || ms > 60000) { call.reject("定位时限无效", "INVALID_ARGUMENT"); return; }
         main.post(() -> {
             if (active != null) { call.reject("正在定位", "BUSY"); return; }
-            active = new Request(call);
-            main.postDelayed(active.timeout, ms);
-            if (granted(Manifest.permission.ACCESS_COARSE_LOCATION)) authorized(call);
+            active = new Request(call, ms);
+            boolean highAccuracy = call.getBoolean("enableHighAccuracy", false);
+            boolean hasPermission = granted(Manifest.permission.ACCESS_COARSE_LOCATION)
+                && (!highAccuracy || granted(Manifest.permission.ACCESS_FINE_LOCATION));
+            if (hasPermission) authorized(call);
             else requestPermissionForAlias("location", call, "authorized");
         });
     }
@@ -58,13 +60,19 @@ public class ShellLocationPlugin extends Plugin {
 
     private final class Request implements LocationListener {
         final PluginCall call;
+        final int timeoutMs;
         final Runnable timeout = () -> fail("定位超时", "TIMEOUT");
         final LocationManager manager = getContext().getSystemService(LocationManager.class);
 
-        Request(PluginCall call) { this.call = call; }
+        Request(PluginCall call, int timeoutMs) {
+            this.call = call;
+            this.timeoutMs = timeoutMs;
+        }
 
         @SuppressLint("MissingPermission")
         void start(boolean precise) {
+            if (manager == null) { fail("定位服务不可用", "UNAVAILABLE"); return; }
+            main.postDelayed(timeout, timeoutMs);
             try {
                 List<String> enabled = manager.getProviders(true);
                 String provider;
