@@ -11,6 +11,9 @@
 | Gradle wrapper | 本仓库包含 wrapper 脚本与 jar | Apache-2.0 脚本声明已保留；核验 jar 来源/摘要及分发要求 |
 | AndroidX Browser 1.8.0 | Android 应用内浏览器插件使用 Custom Tabs | 核对 AndroidX 版权与许可证声明 |
 | AndroidX Biometric 1.1.0 | Android 生物识别插件按需引入 | 核对 AndroidX 版权与许可证声明 |
+| AndroidX WorkManager 2.10.0 | Android 后台上传能力按需引入 | 核对 Apache-2.0 许可证与 AndroidX 声明 |
+| Kotlinx Coroutines Android 1.10.2 | Android 屏幕共享等 Kotlin 能力按需引入 | 核对 Apache-2.0 许可证与版权声明 |
+| Gson 2.10.1 / 2.13.2 & org.json 20250517 | Android 序列化与 JVM 单元测试依赖 | 核对 Apache-2.0 / JSON 许可证边界 |
 | ZXing Android Embedded 4.3.0 / ZXing Core 3.5.3 | Android 扫码插件按需引入 | 核对 Apache-2.0 许可证和上游 NOTICE |
 | RootEncoder | Android 屏幕 RTMPS 推流，按能力启用 | 核实所固定版本的许可证、NOTICE 和其传递依赖 |
 | HaishinKit | iOS 广播扩展推流，Swift Package | 核实固定版本与传递依赖的许可证 |

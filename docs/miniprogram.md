@@ -45,7 +45,7 @@ appshell publish miniprogram --env test --kind app --robot 1 --notes '小程序�
 
 - `prebuild`：生成 `.appshell/miniprogram/`，用微信开发者工具导入该目录（不是内层 `miniprogram/`）。
 - `build`：再输出 `.appshell/out/<App>-miniprogram-<version>-<env>.zip` 及 `.sha256`。这是**源码工程归档，不是 wxapkg**；本地生成不需要上传密钥、微信登录或 Web 构建工具。
-- `publish`：构建后用锁定的 `miniprogram-ci` 编译上传开发版本。`--robot` 是 1–30 整数，`--notes` 必须显式提供、非空且至多 1024 UTF-8 字节；不要在说明中放敏感数据。
+- `publish`：构建后用可选依赖 `miniprogram-ci`（需按需执行 `npm install --save-dev miniprogram-ci@2.1.31`）编译上传开发版本。`--robot` 是 1–30 整数，`--notes` 必须显式提供、非空且至多 1024 UTF-8 字节；不要在说明中放敏感数据。
 - `--dry-run`：生成工程/归档、返回计划，不加载上传 SDK、不读取私钥、不连接微信上传。
 - 无 `--type` 区分；本地 `prebuild/build` 可 `--allow-dirty`（来源清单明确记录），真实 publish 和 dry-run publish 均要求干净提交。
 - 不支持 `webbundle`、`--candidate`、`--os`、`--simulator`。小程序不走 Artifact Service：`publish` 接受但不使用 `--token-env`，其他命令带 `--token-env` 仍报错。

@@ -34,7 +34,7 @@ jobs:
         with:
           node-version: 22.18.0
           cache: npm
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npm run check --if-present
       - name: Build, verify and deliver
         shell: bash

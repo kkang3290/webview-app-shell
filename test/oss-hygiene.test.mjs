@@ -5,7 +5,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const ignored = new Set(['.git', 'node_modules'])
+const ignored = new Set(['.git', 'node_modules', '.appshell', 'dist'])
 const textExtensions = new Set(['.cjs', '.ets', '.gradle', '.java', '.js', '.json', '.json5', '.kt', '.mjs', '.md', '.plist', '.pro', '.properties', '.rb', '.swift', '.ts', '.txt', '.xml'])
 
 function filesUnder(dir) {

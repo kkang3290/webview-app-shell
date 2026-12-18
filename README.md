@@ -31,7 +31,7 @@ npx appshell --help
 - iOS：macOS、Xcode、CocoaPods、可加载 `xcodeproj` 的 Ruby；真机签名需要开发者账号。
 - 桌面：electron-builder 下载对应 Electron 运行时；跨平台打包依赖宿主系统与签名工具。
 - HarmonyOS：[DevEco / Hvigor 与签名配置](docs/harmony.md)。
-- 微信小程序：本地生成无需密钥；真实上传需要有 `web-view` 资质的小程序和上传私钥。
+- 微信小程序：本地生成无需密钥或上传 SDK；真实上传需要有 `web-view` 资质的小程序、上传私钥，并按需安装可选依赖 `miniprogram-ci@2.1.31`。
 
 未预置业务服务器。依赖下载、SDK、用户配置的后端及显式发布操作仍可能访问网络。
 
@@ -41,7 +41,7 @@ Android、iOS 和 Electron 主窗口可以启用[启动诊断与恢复](docs/dia
 
 [运行示例](examples/runtime) 提供 Android 和 iOS 模拟器工程所需的最小资源，以及项目插件 Echo 和内置插件的接入示例。[运行时接入指南](docs/runtime.md) 包含配置、事件、存储和插件编写方法。
 
-运行 `npx appshell plugin list` 可查看[随包提供的原生插件](docs/native-plugins.md)。Android、iOS 和 Electron 均支持选图、文本剪贴板、安全存储、文件管理与预览、后台下载和应用内浏览器。移动端还支持拍照、扫码、定位、生物识别和系统分享。插件默认关闭。
+运行 `npx appshell plugin list` 可查看[随包提供的原生插件](docs/native-plugins.md)。Android、iOS 和 Electron 均支持选图、文本剪贴板、安全存储、文件管理与预览、后台下载、应用内浏览器、原生对话框和原生详情页。移动端还支持拍照、扫码、定位、生物识别和系统分享。插件默认关闭。
 
 [导航、下载与离线恢复指南](docs/navigation-and-files.md) 说明如何使用宿主历史、处理返回键、监听重连，以及将 HTTPS 文件下载到应用私有目录。
 
@@ -98,6 +98,7 @@ Web 构建收到 `APPSHELL_PLATFORM`、`APPSHELL_ENV`、`APPSHELL_APP_ID` 及所
 | `recording` | 原生 PCM / AAC、前台服务、输入设备选择 | 原生 PCM / AAC、配置后支持后台录音 | 页面采集、主进程落盘 | Web 录音长时任务辅助；无 NativeRecorder |
 | `hotUpdate` | WebBundle、确认与回退 | WebBundle、可共用 Android 包 | WebBundle、确认与回退 | 不支持 |
 | `backgroundUpload` | WorkManager | 后台 URLSession | 持久化主进程队列 | 不支持 |
+| `backgroundJobs` | JobScheduler | BGAppRefreshTask | 主进程持久化调度 | 不支持 |
 | `push` | 极光 / 个推及厂商通道 | APNs | 不支持 | 不支持 |
 | `wechat` | 登录、支付、分享 | 需业务扩展 | 不支持 | 不支持 |
 | `screenCapture` | MediaProjection / RTMPS | ReplayKit 广播扩展 / RTMPS | 选源、快照、getDisplayMedia | 不支持 |
