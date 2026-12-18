@@ -88,12 +88,16 @@ function createScreenCapture(deps) {
     selections.set(contents.id, { sourceId: raw.sourceId, at: Date.now() })
   }
 
-  /** getDisplayMedia 的处理：只给本应用窗口、且刚 select 过的来源。 */
+  /** getDisplayMedia 的处理：只给本应用窗口主框架、且刚 select 过的来源。 */
   async function handleRequest(request, callback) {
     const contents = request.frame ? WebContents.fromFrame(request.frame) : null
-    const selection = contents ? selections.get(contents.id) : null
-    if (contents) selections.delete(contents.id)
-    if (!contents || !deps.isTrusted(contents) || !selection || Date.now() - selection.at > SELECTION_TTL_MS) {
+    if (!contents || request.frame !== contents.mainFrame || !deps.isTrusted(contents)) {
+      callback({})
+      return
+    }
+    const selection = selections.get(contents.id)
+    selections.delete(contents.id)
+    if (!selection || Date.now() - selection.at > SELECTION_TTL_MS) {
       callback({})
       return
     }
@@ -119,7 +123,9 @@ function createScreenCapture(deps) {
       guard.handle('appshell:screen:select', (payload, { sender }) => select(payload, sender))
     },
     forget(contents) {
-      selections.delete(contents.id)
+      if (contents !== null && contents !== undefined) {
+        selections.delete(typeof contents === 'number' ? contents : contents.id)
+      }
     },
   }
 }

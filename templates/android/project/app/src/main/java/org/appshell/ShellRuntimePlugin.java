@@ -21,8 +21,10 @@ import org.json.JSONException;
 
 @CapacitorPlugin(name = "ShellRuntime")
 public final class ShellRuntimePlugin extends Plugin {
+    private static final String LAUNCH_RECORDED_EXTRA = "org.appshell.launch_recorded";
     private final ArrayDeque<JSObject> launches = new ArrayDeque<>();
     private ConnectivityManager connectivity;
+    private boolean networkRegistered;
     private final ConnectivityManager.NetworkCallback network = new ConnectivityManager.NetworkCallback() {
         @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities caps) {
             notifyListeners("network", status(caps));
@@ -34,11 +36,28 @@ public final class ShellRuntimePlugin extends Plugin {
 
     @Override public void load() {
         connectivity = getContext().getSystemService(ConnectivityManager.class);
-        if (connectivity != null) connectivity.registerDefaultNetworkCallback(network);
+        if (connectivity != null) {
+            try {
+                connectivity.registerDefaultNetworkCallback(network);
+                networkRegistered = true;
+            } catch (RuntimeException ignored) {
+                networkRegistered = false;
+            }
+        }
+        android.app.Activity activity = getActivity();
+        if (activity != null) recordLaunchIntent(activity.getIntent());
     }
 
     @Override protected void handleOnDestroy() {
-        if (connectivity != null) connectivity.unregisterNetworkCallback(network);
+        if (connectivity != null && networkRegistered) {
+            try {
+                connectivity.unregisterNetworkCallback(network);
+            } catch (RuntimeException ignored) {
+                // Already unregistered or system unavailable.
+            } finally {
+                networkRegistered = false;
+            }
+        }
     }
 
     @PluginMethod public void getInfo(PluginCall call) {
@@ -49,9 +68,13 @@ public final class ShellRuntimePlugin extends Plugin {
     @PluginMethod public void openUpdate(PluginCall call) {
         try {
             String url = new JSObject(AppShellConfig.RUNTIME_INFO).getJSONObject("appUpdate").getString("storeUrl");
-            getActivity().runOnUiThread(() -> {
+            android.app.Activity activity = getActivity();
+            if (activity == null) { call.reject("无法打开升级入口", "UNAVAILABLE"); return; }
+            activity.runOnUiThread(() -> {
+                android.app.Activity current = getActivity();
+                if (current == null) { call.reject("无法打开升级入口", "UNAVAILABLE"); return; }
                 try {
-                    getActivity().startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)));
+                    current.startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)));
                     call.resolve(new JSObject().put("opened", true));
                 } catch (RuntimeException e) { call.reject("无法打开升级入口", "UNAVAILABLE", e); }
             });
@@ -60,7 +83,10 @@ public final class ShellRuntimePlugin extends Plugin {
 
     @PluginMethod public void navigation(PluginCall call) {
         String action = call.getString("action", "");
-        getActivity().runOnUiThread(() -> {
+        android.app.Activity activity = getActivity();
+        if (activity == null) { call.reject("Activity unavailable", "UNAVAILABLE"); return; }
+        activity.runOnUiThread(() -> {
+            if (getBridge() == null) { call.reject("Bridge unavailable", "UNAVAILABLE"); return; }
             WebView view = getBridge().getWebView();
             boolean back = view.canGoBack() && !MainActivity.isRootPage(
                 view.getUrl(), getBridge().getLocalUrl(), AppShellConfig.ROOT_PAGES);
@@ -105,10 +131,16 @@ public final class ShellRuntimePlugin extends Plugin {
     @Override protected void handleOnPause() { notifyListeners("state", new JSObject().put("active", false)); }
 
     @Override protected void handleOnNewIntent(Intent intent) {
+        recordLaunchIntent(intent);
+    }
+
+    private void recordLaunchIntent(Intent intent) {
         if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        if (intent.getBooleanExtra(LAUNCH_RECORDED_EXTRA, false)) return;
         String path = MainActivity.shortcutPath(intent.getStringExtra(MainActivity.SHORTCUT_PATH_EXTRA), AppShellConfig.SHORTCUTS);
         String url = path != null ? path : intent.getDataString();
         if (url == null) return;
+        intent.putExtra(LAUNCH_RECORDED_EXTRA, true);
         synchronized (launches) {
             if (launches.size() >= 32) launches.removeFirst();
             launches.addLast(new JSObject().put("source", path != null ? "shortcut" : "deeplink").put("url", url));

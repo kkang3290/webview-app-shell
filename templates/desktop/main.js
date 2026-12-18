@@ -4,6 +4,7 @@
 
 const path = require('node:path')
 const fs = require('node:fs')
+const crypto = require('node:crypto')
 const { app, BrowserWindow, Menu, dialog, clipboard, ipcMain, session, shell } = require('electron')
 const { startLocalSite, NONCE_COOKIE } = require('./lib/site')
 const { createDiagnostics } = require('./lib/diagnostics')
@@ -61,6 +62,7 @@ let siteOrigin = null
 let windowManager = null
 /** 能力组 system：托盘 / 主窗口控制 / 退出确认（没开时为 null）。 */
 let systemShell = null
+let screenCapture = null
 let quitting = false
 const pendingUrls = []
 
@@ -155,15 +157,21 @@ function installMenu() {
 
 // ─── 媒体权限 ────────────────────────────────────────────────
 
+function isTrustedOrigin(requestingOrigin, details) {
+  const candidates = [requestingOrigin, details?.requestingOrigin, details?.securityOrigin, details?.requestingUrl]
+    .filter(value => typeof value === 'string' && value.length > 0)
+  return candidates.length > 0 && candidates.every(value => isSameOrigin(value, siteOrigin))
+}
+
 function registerMediaPermissions() {
   const allowed = new Set(['media', 'clipboard-sanitized-write', 'notifications', 'fullscreen'])
   // 屏幕共享：getDisplayMedia 先过这一道权限，再到 lib/screen.js 的来源处理（那里只交出 select 过的来源）。
   // 不放行的话即使选好了来源也一律 NotAllowedError。
   if (shellConfig.capabilities.includes('screenCapture')) allowed.add('display-capture')
-  session.defaultSession.setPermissionCheckHandler((contents, permission) =>
-    allowed.has(permission) && contents !== null && isTrusted(contents))
-  session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => {
-    callback(allowed.has(permission) && isTrusted(contents))
+  session.defaultSession.setPermissionCheckHandler((contents, permission, requestingOrigin, details) =>
+    allowed.has(permission) && contents !== null && isTrusted(contents) && isTrustedOrigin(requestingOrigin, details))
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+    callback(allowed.has(permission) && isTrusted(contents) && isTrustedOrigin(null, details))
   })
 }
 
@@ -182,7 +190,10 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
       sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
       // 窗口最小化 / 被遮挡时不节流定时器：录音、实时转写依赖页面持续运行。
       backgroundThrottling: false,
       devTools: shellConfig.debug,
@@ -196,7 +207,13 @@ function createWindow() {
     ...options,
     webPreferences: {
       ...options.webPreferences,
-      preload: defaults.webPreferences.preload, contextIsolation: true, nodeIntegration: false, sandbox: true,
+      preload: defaults.webPreferences.preload,
+      contextIsolation: true,
+      nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
     },
   })
   systemShell?.attach(mainWindow)
@@ -212,7 +229,9 @@ function createWindow() {
     if (/^https?:/.test(url)) void shell.openExternal(url)
   })
   const created = mainWindow
+  const createdContentsId = created.webContents.id
   mainWindow.on('closed', () => {
+    screenCapture?.forget({ id: createdContentsId })
     // 旧窗口的 closed 可能迟到于新窗口建好，只清自己
     if (mainWindow === created) mainWindow = null
   })
@@ -249,10 +268,21 @@ async function main() {
       apply: shellConfig.hotUpdate.apply, shellVersion: shellConfig.appVersion, bridgeVersion: shellConfig.runtime.bridgeVersion,
     })
   }
+  const mainWindowToken = webBundles ? crypto.randomBytes(32).toString('base64url') : null
+  const isMainWindowRequest = req => {
+    const got = req.headers['x-appshell-main-window']
+    if (typeof got !== 'string' || !mainWindowToken) return false
+    const a = Buffer.from(got)
+    const b = Buffer.from(mainWindowToken)
+    return a.length === b.length && crypto.timingSafeEqual(a, b)
+  }
   const site = await startLocalSite({
     webRoot: () => (webBundles ? webBundles.currentWebRoot() : WEB_ROOT),
     apiPath: shellConfig.apiPath, apiTarget: shellConfig.apiTarget, userDataDir: userData,
-    webBundles: webBundles && { prefix: shellConfig.hotUpdate.endpointPrefix, applyMode: shellConfig.hotUpdate.apply, ...webBundles },
+    webBundles: webBundles && {
+      prefix: shellConfig.hotUpdate.endpointPrefix, applyMode: shellConfig.hotUpdate.apply,
+      ...webBundles, isMainWindowRequest,
+    },
     // 外壳身份牌：真网页上这个路径会被 SPA fallback 接成 HTML，页面靠 content-type 认出自己在桌面外壳里
     desktopInfo: shellConfig.hotUpdate && {
       path: `${shellConfig.hotUpdate.endpointPrefix}/desktop-info`,
@@ -263,11 +293,27 @@ async function main() {
     },
   })
   siteOrigin = site.origin
+  if (webBundles && mainWindowToken) {
+    session.defaultSession.webRequest.onBeforeSendHeaders(
+      { urls: [`${site.origin}${shellConfig.hotUpdate.endpointPrefix}/*`] },
+      (details, callback) => {
+        const requestHeaders = { ...details.requestHeaders }
+        for (const key of Object.keys(requestHeaders)) {
+          if (key.toLowerCase() === 'x-appshell-main-window') delete requestHeaders[key]
+        }
+        if (mainWindow && !mainWindow.isDestroyed() && details.webContentsId === mainWindow.webContents.id &&
+            (!details.frame || details.frame === mainWindow.webContents.mainFrame)) {
+          requestHeaders['x-appshell-main-window'] = mainWindowToken
+        }
+        callback({ requestHeaders })
+      }
+    )
+  }
   // 启动口令必须在开窗前写进 cookie：第一个请求就是 loadURL 的 GET /，没有口令会 403。
   // 不设过期时间 = 会话 cookie，不落盘；httpOnly，页面脚本读不到。
   await session.defaultSession.cookies.set({ url: site.origin, name: NONCE_COOKIE, value: site.nonce, httpOnly: true, sameSite: 'strict' })
   registerMediaPermissions()
-  registerRuntime({ guard, config: shellConfig, userData })
+  const runtimeHandle = registerRuntime({ guard, config: shellConfig, userData })
   diagnostics = createDiagnostics({ guard, config: shellConfig, userData })
 
   guard.handle('appshell:app:info', async () => ({
@@ -286,7 +332,7 @@ async function main() {
   if (shellConfig.capabilities.includes('backgroundUpload')) {
     uploader = createUploader({
       root: path.join(userData, 'appshell-uploads'),
-      allowedRoot: userData,
+      allowedRoots: [path.join(userData, 'appshell-recordings'), path.join(userData, 'appshell-files')],
       debug: shellConfig.debug,
       guard,
       emit: (event, data) => send('appshell:upload:event', { event, data }),
@@ -315,7 +361,12 @@ async function main() {
   }
 
   if (shellConfig.capabilities.includes('screenCapture')) {
-    createScreenCapture({ electron: require('electron'), isTrusted }).register(guard)
+    screenCapture = createScreenCapture({ electron: require('electron'), isTrusted })
+    screenCapture.register(guard)
+    app.on('web-contents-created', (_event, contents) => {
+      const id = contents.id
+      contents.once('destroyed', () => screenCapture?.forget({ id }))
+    })
   }
 
   if (extension?.setup) {
@@ -364,6 +415,7 @@ async function main() {
   app.on('will-quit', () => {
     windowManager?.closeAll()
     systemShell?.destroy()
+    runtimeHandle?.stop?.()
     uploader?.stop()
     webBundles?.stop()
     site.server.close()

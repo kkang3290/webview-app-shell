@@ -29,6 +29,54 @@ import java.io.OutputStream;
 @CapacitorPlugin(name = "AppControl")
 public class AppControlPlugin extends Plugin {
     static final String IMAGE_RELATIVE_PATH = Environment.DIRECTORY_PICTURES + "/" + AppShellConfig.STORAGE_DIR;
+    static final int MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+    static final int MAX_IMAGE_BASE64_CHARS = 14_400_000;
+    private static final long SHARE_FILE_TTL_MS = 5L * 60 * 1000;
+    private static final int MAX_DUPLICATE_SEQUENCE = 1000;
+
+    private void runWithActivity(PluginCall call, Runnable action) {
+        Activity activity = getActivity();
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            call.reject("Activity is unavailable");
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            Activity current = getActivity();
+            if (current == null || current.isFinishing() || current.isDestroyed()) {
+                call.reject("Activity is unavailable");
+                return;
+            }
+            action.run();
+        });
+    }
+
+    private static byte[] decodeImageBase64(PluginCall call) {
+        String encoded = call.getString("data");
+        if (encoded == null || encoded.trim().isEmpty()) {
+            call.reject("Image data is required");
+            return null;
+        }
+        if (encoded.length() > MAX_IMAGE_BASE64_CHARS) {
+            call.reject("Image data exceeds 10 MiB limit");
+            return null;
+        }
+        final byte[] bytes;
+        try {
+            bytes = Base64.decode(encoded, Base64.DEFAULT);
+        } catch (IllegalArgumentException error) {
+            call.reject("Invalid image data");
+            return null;
+        }
+        if (bytes.length == 0) {
+            call.reject("Image data is empty");
+            return null;
+        }
+        if (bytes.length > MAX_IMAGE_BYTES) {
+            call.reject("Image data exceeds 10 MiB limit");
+            return null;
+        }
+        return bytes;
+    }
 
     @PluginMethod
     public void shareText(PluginCall call) {
@@ -41,7 +89,7 @@ public class AppControlPlugin extends Plugin {
             .setType("text/plain")
             .putExtra(Intent.EXTRA_SUBJECT, call.getString("title", AppShellConfig.APP_NAME))
             .putExtra(Intent.EXTRA_TEXT, text);
-        getActivity().runOnUiThread(() -> {
+        runWithActivity(call, () -> {
             try {
                 startActivityForResult(call, Intent.createChooser(send, null), "shareResult");
             } catch (ActivityNotFoundException error) {
@@ -60,22 +108,8 @@ public class AppControlPlugin extends Plugin {
 
     @PluginMethod
     public void saveImage(PluginCall call) {
-        String encoded = call.getString("data");
-        if (encoded == null || encoded.trim().isEmpty()) {
-            call.reject("Image data is required");
-            return;
-        }
-        final byte[] bytes;
-        try {
-            bytes = Base64.decode(encoded, Base64.DEFAULT);
-        } catch (IllegalArgumentException error) {
-            call.reject("Invalid image data");
-            return;
-        }
-        if (bytes.length == 0) {
-            call.reject("Image data is empty");
-            return;
-        }
+        final byte[] bytes = decodeImageBase64(call);
+        if (bytes == null) return;
         String filename = imageFilename(call.getString("filename"));
         new Thread(() -> {
             try {
@@ -95,34 +129,31 @@ public class AppControlPlugin extends Plugin {
      */
     @PluginMethod
     public void shareImage(PluginCall call) {
-        String encoded = call.getString("data");
-        if (encoded == null || encoded.trim().isEmpty()) {
-            call.reject("Image data is required");
-            return;
-        }
-        final byte[] bytes;
-        try {
-            bytes = Base64.decode(encoded, Base64.DEFAULT);
-        } catch (IllegalArgumentException error) {
-            call.reject("Invalid image data");
-            return;
-        }
-        if (bytes.length == 0) {
-            call.reject("Image data is empty");
-            return;
-        }
+        final byte[] bytes = decodeImageBase64(call);
+        if (bytes == null) return;
         String filename = imageFilename(call.getString("filename"));
         String title = call.getString("title", AppShellConfig.APP_NAME);
         new Thread(() -> {
             final Uri uri;
             try {
                 File directory = new File(getContext().getCacheDir(), "appshell-share");
-                // 只留这一次要分享的图：上一次的接收方早已读完
-                File[] stale = directory.listFiles();
-                if (stale != null) for (File file : stale) //noinspection ResultOfMethodCallIgnored
-                    file.delete();
                 if (!directory.mkdirs() && !directory.isDirectory()) throw new IOException("cache directory unavailable");
+                long cutoff = System.currentTimeMillis() - SHARE_FILE_TTL_MS;
+                File[] stale = directory.listFiles();
+                if (stale != null) {
+                    for (File candidate : stale) {
+                        if (candidate.lastModified() < cutoff) {
+                            //noinspection ResultOfMethodCallIgnored
+                            candidate.delete();
+                        }
+                    }
+                }
                 File file = new File(directory, filename);
+                int sequence = 1;
+                while (file.exists() && sequence <= MAX_DUPLICATE_SEQUENCE) {
+                    file = new File(directory, numberedImageFilename(filename, sequence++));
+                }
+                if (file.exists()) throw new IOException("Unable to allocate unique share filename");
                 try (OutputStream out = new FileOutputStream(file)) {
                     out.write(bytes);
                 }
@@ -139,7 +170,7 @@ public class AppControlPlugin extends Plugin {
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             send.setClipData(android.content.ClipData.newRawUri(title, uri));
             Intent chooser = Intent.createChooser(send, null).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            getActivity().runOnUiThread(() -> {
+            runWithActivity(call, () -> {
                 try {
                     startActivityForResult(call, chooser, "shareResult");
                 } catch (ActivityNotFoundException error) {
@@ -155,6 +186,14 @@ public class AppControlPlugin extends Plugin {
         return FileNames.truncateKeepingExtension(filename, FileNames.MAX_NAME_LENGTH);
     }
 
+    static String numberedImageFilename(String filename, int sequence) {
+        String suffix = " (" + sequence + ").png";
+        String base = FileNames.baseName(filename);
+        int maxBase = Math.max(1, FileNames.MAX_NAME_LENGTH - suffix.length());
+        if (base.length() > maxBase) base = base.substring(0, maxBase);
+        return imageFilename(base + suffix);
+    }
+
     private Uri writeImage(String filename, byte[] bytes) throws IOException {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             return writeModernImage(filename, bytes);
@@ -167,7 +206,10 @@ public class AppControlPlugin extends Plugin {
         if (!directory.exists() && !directory.mkdirs()) throw new IOException("Image directory unavailable");
         File file = new File(directory, filename);
         int sequence = 1;
-        while (file.exists()) file = new File(directory, imageFilename(FileNames.baseName(filename) + " (" + sequence++ + ").png"));
+        while (file.exists()) {
+            if (sequence > MAX_DUPLICATE_SEQUENCE) throw new IOException("Too many duplicate image filenames");
+            file = new File(directory, numberedImageFilename(filename, sequence++));
+        }
         try (OutputStream stream = new FileOutputStream(file)) {
             stream.write(bytes);
         }
@@ -203,9 +245,10 @@ public class AppControlPlugin extends Plugin {
 
     @PluginMethod
     public void exitApp(PluginCall call) {
-        getActivity().runOnUiThread(() -> {
+        runWithActivity(call, () -> {
             call.resolve();
-            getActivity().finishAndRemoveTask();
+            Activity current = getActivity();
+            if (current != null) current.finishAndRemoveTask();
         });
     }
 }

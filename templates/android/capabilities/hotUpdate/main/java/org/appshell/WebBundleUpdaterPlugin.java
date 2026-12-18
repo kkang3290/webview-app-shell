@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
@@ -34,6 +35,11 @@ import java.util.zip.ZipInputStream;
 public class WebBundleUpdaterPlugin extends Plugin {
     private static final Pattern CHROMIUM_VERSION = Pattern.compile("\\bChrome/(\\d+)\\.");
     private static final ExecutorService DOWNLOADS = Executors.newSingleThreadExecutor();
+    private static final long MAX_METADATA_BYTES = 64L * 1024;
+    private static final long MAX_DOWNLOAD_BYTES = 100L * 1024 * 1024;
+    private static final long MAX_EXTRACTED_BYTES = 150L * 1024 * 1024;
+    private static final int MAX_ZIP_ENTRIES = 4096;
+    private static final int MAX_REDIRECTS = 3;
     private static volatile WebBundleStore store;
 
     static void prepareBeforeBridge(Context context) {
@@ -117,13 +123,31 @@ public class WebBundleUpdaterPlugin extends Plugin {
         return store.directory(version);
     }
 
+    static boolean allowedInstallUrl(String rawUrl, String latestUrl) {
+        if (rawUrl == null || latestUrl == null || latestUrl.isEmpty()) return false;
+        try {
+            URI target = URI.create(rawUrl);
+            URI configured = URI.create(latestUrl);
+            if (!"https".equalsIgnoreCase(target.getScheme()) || !"https".equalsIgnoreCase(configured.getScheme())) return false;
+            if (target.getRawUserInfo() != null || configured.getRawUserInfo() != null) return false;
+            String targetHost = target.getHost();
+            String configuredHost = configured.getHost();
+            if (targetHost == null || configuredHost == null || !targetHost.equalsIgnoreCase(configuredHost)) return false;
+            int targetPort = target.getPort() == -1 ? 443 : target.getPort();
+            int configuredPort = configured.getPort() == -1 ? 443 : configured.getPort();
+            return targetPort == configuredPort;
+        } catch (IllegalArgumentException error) {
+            return false;
+        }
+    }
+
     @PluginMethod public void install(PluginCall call) {
         if (!requireSupportedWebView(call)) return;
         String url = call.getString("url");
         String version = call.getString("version");
         String sha = AutoUpdate.parseSha256(call.getString("sha256"));
-        if (url == null || !url.startsWith("https://") || !AutoUpdate.isVersion(version) || sha == null) {
-            call.reject("需要 https 的 url、三段版本号和 sha256", "INVALID_ARGUMENT");
+        if (!allowedInstallUrl(url, AppShellConfig.HOT_UPDATE_LATEST_URL) || !AutoUpdate.isVersion(version) || sha == null) {
+            call.reject("需要同源 https 的 url、三段版本号和 sha256", "INVALID_ARGUMENT");
             return;
         }
         DOWNLOADS.execute(() -> {
@@ -157,21 +181,63 @@ public class WebBundleUpdaterPlugin extends Plugin {
     private void switchPage(PluginCall call) {
         String active = store.active();
         call.resolve(new JSObject().put("version", store.current()));
-        getActivity().runOnUiThread(() -> {
+        android.app.Activity activity = getActivity();
+        if (activity == null) return;
+        activity.runOnUiThread(() -> {
+            if (getBridge() == null) return;
             if (active == null) getBridge().setServerAssetPath("public");
             else getBridge().setServerBasePath(store.directory(active).getAbsolutePath());
         });
     }
 
-    private static String httpGet(String url) throws IOException {
-        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
-        connection.setConnectTimeout(15_000);
-        connection.setReadTimeout(30_000);
+    private static HttpURLConnection openHttpsConnection(String rawUrl, int connectTimeoutMs, int readTimeoutMs) throws IOException {
+        URI current;
         try {
-            if (connection.getResponseCode() != 200) throw new IOException("HTTP " + connection.getResponseCode());
+            current = URI.create(rawUrl);
+        } catch (IllegalArgumentException error) {
+            throw new IOException("无效地址", error);
+        }
+        for (int hops = 0; hops <= MAX_REDIRECTS; hops++) {
+            if (!"https".equalsIgnoreCase(current.getScheme()) || current.getRawUserInfo() != null) {
+                throw new IOException("仅允许无凭证的 https 地址");
+            }
+            HttpURLConnection connection = (HttpURLConnection) current.toURL().openConnection();
+            connection.setConnectTimeout(connectTimeoutMs);
+            connection.setReadTimeout(readTimeoutMs);
+            connection.setInstanceFollowRedirects(false);
+            int code = connection.getResponseCode();
+            if (code >= 300 && code < 400) {
+                String location = connection.getHeaderField("Location");
+                connection.disconnect();
+                if (location == null || location.isEmpty() || hops == MAX_REDIRECTS) {
+                    throw new IOException("重定向无效或次数过多: HTTP " + code);
+                }
+                try {
+                    current = current.resolve(location);
+                } catch (IllegalArgumentException error) {
+                    throw new IOException("重定向地址无效", error);
+                }
+                continue;
+            }
+            if (code != 200) {
+                connection.disconnect();
+                throw new IOException("HTTP " + code);
+            }
+            return connection;
+        }
+        throw new IOException("重定向次数过多");
+    }
+
+    private static String httpGet(String url) throws IOException {
+        HttpURLConnection connection = openHttpsConnection(url, 15_000, 30_000);
+        try {
+            long contentLength = connection.getContentLengthLong();
+            if (contentLength > MAX_METADATA_BYTES) {
+                throw new IOException("元数据响应超过大小限制");
+            }
             try (InputStream in = connection.getInputStream()) {
                 java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-                copy(in, out);
+                copy(in, out, MAX_METADATA_BYTES);
                 return out.toString("UTF-8");
             }
         } finally {
@@ -200,19 +266,17 @@ public class WebBundleUpdaterPlugin extends Plugin {
     // ── 下载与解压 ──────────────────────────────────────────────────────────
 
     private void download(String url, File target, String expectedSha256) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
-        connection.setConnectTimeout(15_000);
-        connection.setReadTimeout(60_000);
-        connection.setInstanceFollowRedirects(true);
+        HttpURLConnection connection = openHttpsConnection(url, 15_000, 60_000);
         try {
-            if (connection.getResponseCode() != 200) {
-                throw new IOException("下载返回 " + connection.getResponseCode());
+            long contentLength = connection.getContentLengthLong();
+            if (contentLength > MAX_DOWNLOAD_BYTES) {
+                throw new IOException("热更新包超过大小限制");
             }
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             try (InputStream in = new DigestInputStream(
                     new BufferedInputStream(connection.getInputStream()), digest);
                  OutputStream out = new FileOutputStream(target)) {
-                copy(in, out);
+                copy(in, out, MAX_DOWNLOAD_BYTES);
             }
             String actual = hex(digest.digest());
             if (!actual.equalsIgnoreCase(expectedSha256.trim())) {
@@ -232,9 +296,14 @@ public class WebBundleUpdaterPlugin extends Plugin {
             throw new IOException("建不了解压目录 " + tmpDir);
         }
         String tmpCanonical = tmpDir.getCanonicalPath() + File.separator;
+        int entries = 0;
+        long totalBytes = 0;
         try (ZipInputStream in = new ZipInputStream(new BufferedInputStream(new FileInputStream(zip)))) {
             ZipEntry entry;
             while ((entry = in.getNextEntry()) != null) {
+                if (++entries > MAX_ZIP_ENTRIES) {
+                    throw new IOException("zip 条目数量超过限制");
+                }
                 File out = new File(tmpDir, entry.getName());
                 // zip-slip：条目名里的 ../ 会把文件写出目录外
                 if (!out.getCanonicalPath().startsWith(tmpCanonical)) {
@@ -248,7 +317,7 @@ public class WebBundleUpdaterPlugin extends Plugin {
                 //noinspection ResultOfMethodCallIgnored
                 out.getParentFile().mkdirs();
                 try (OutputStream fileOut = new FileOutputStream(out)) {
-                    copy(in, fileOut);
+                    totalBytes += copy(in, fileOut, MAX_EXTRACTED_BYTES - totalBytes);
                 }
             }
         }
@@ -265,13 +334,19 @@ public class WebBundleUpdaterPlugin extends Plugin {
         return finalDir;
     }
 
-    /** 只保留正在用的和刚装好的包，其余删掉，别让旧版本把用户的存储吃光。 */
-    private static void copy(InputStream in, OutputStream out) throws IOException {
+    /** 带上限的流拷贝，超过 maxBytes 立刻中止，防止内存或存储耗尽。 */
+    private static long copy(InputStream in, OutputStream out, long maxBytes) throws IOException {
         byte[] buffer = new byte[64 * 1024];
+        long total = 0;
         int read;
         while ((read = in.read(buffer)) != -1) {
+            total += read;
+            if (total > maxBytes) {
+                throw new IOException("数据体积超过限制");
+            }
             out.write(buffer, 0, read);
         }
+        return total;
     }
 
     private static String hex(byte[] bytes) {

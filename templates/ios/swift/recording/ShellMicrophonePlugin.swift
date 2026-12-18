@@ -96,12 +96,17 @@ final class ShellMicrophonePlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func requestMicrophone(_ call: CAPPluginCall) {
-        AVAudioApplication.requestRecordPermission { granted in
+        let finish: (Bool) -> Void = { granted in
             DispatchQueue.main.async {
                 var result = self.snapshot()
                 result["outcome"] = granted ? "granted" : "blocked"
                 call.resolve(result)
             }
+        }
+        if #available(iOS 17.0, *) {
+            AVAudioApplication.requestRecordPermission(completionHandler: finish)
+        } else {
+            AVAudioSession.sharedInstance().requestRecordPermission(finish)
         }
     }
 
@@ -127,11 +132,21 @@ final class ShellMicrophonePlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func snapshot() -> [String: Any] {
-        let microphone = switch AVAudioApplication.shared.recordPermission {
-        case .granted: "granted"
-        case .undetermined: "prompt"
-        case .denied: "denied"
-        @unknown default: "unknown"
+        let microphone: String
+        if #available(iOS 17.0, *) {
+            microphone = switch AVAudioApplication.shared.recordPermission {
+            case .granted: "granted"
+            case .undetermined: "prompt"
+            case .denied: "denied"
+            @unknown default: "unknown"
+            }
+        } else {
+            microphone = switch AVAudioSession.sharedInstance().recordPermission {
+            case .granted: "granted"
+            case .undetermined: "prompt"
+            case .denied: "denied"
+            @unknown default: "unknown"
+            }
         }
         // 声明了后台音频（ios.backgroundRecording → UIBackgroundModes: audio）时，页面的采集在退到后台、锁屏后继续，
         // 页面据此不再在退后台时主动暂停。

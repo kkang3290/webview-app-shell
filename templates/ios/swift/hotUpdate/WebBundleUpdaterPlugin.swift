@@ -11,6 +11,8 @@ final class WebBundleUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     ].map { CAPPluginMethod(name: $0, returnType: CAPPluginReturnPromise) }
 
     private enum Failure: Error { case http(Int), checksum, invalid(String) }
+    private static let maxMetadataBytes: Int64 = 64 * 1024
+    private static let maxBundleBytes: Int64 = 100 * 1024 * 1024
     private let queue = DispatchQueue(label: "appshell.webbundle", qos: .utility)
 
     override func load() {
@@ -78,10 +80,26 @@ final class WebBundleUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         call.resolve()
     }
 
+    static func allowedInstallURL(_ raw: String) -> URL? {
+        guard !AppShellConfig.hotUpdateLatestURL.isEmpty,
+              let configured = URL(string: AppShellConfig.hotUpdateLatestURL),
+              configured.scheme?.lowercased() == "https",
+              configured.user == nil, configured.password == nil,
+              let configuredHost = configured.host?.lowercased(),
+              let target = URL(string: raw),
+              target.scheme?.lowercased() == "https",
+              target.user == nil, target.password == nil,
+              let targetHost = target.host?.lowercased(),
+              targetHost == configuredHost,
+              (target.port ?? 443) == (configured.port ?? 443)
+        else { return nil }
+        return target
+    }
+
     @objc func install(_ call: CAPPluginCall) {
-        guard let raw = call.getString("url"), let url = URL(string: raw), url.scheme == "https",
+        guard let raw = call.getString("url"), let url = Self.allowedInstallURL(raw),
               let version = call.getString("version"), let sha256 = call.getString("sha256").flatMap(Self.parseSha256)
-        else { return call.reject("需要 https 的 url、三段版本号和 sha256", "INVALID_ARGUMENT") }
+        else { return call.reject("需要同源 https 的 url、三段版本号和 sha256", "INVALID_ARGUMENT") }
         queue.async {
             let state = WebBundleStore.snapshot()
             guard state.accepts(version) else { return call.reject("不可安装的版本", "UPDATE_REJECTED") }
@@ -158,36 +176,146 @@ final class WebBundleUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private static let session: URLSession = {
+    private final class BoundedDataDelegate: NSObject, URLSessionDataDelegate {
+        let maxBytes: Int64
+        let done = DispatchSemaphore(value: 0)
+        private var buffer = Data()
+        private(set) var result: Result<Data, Error> = .failure(Failure.invalid("no response"))
+        private var failed = false
+
+        init(maxBytes: Int64) { self.maxBytes = maxBytes }
+
+        func urlSession(_: URLSession, task _: URLSessionTask, willPerformHTTPRedirection _: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void)
+        {
+            if let url = request.url, url.scheme?.lowercased() == "https", url.user == nil, url.password == nil {
+                completionHandler(request)
+            } else {
+                completionHandler(nil)
+            }
+        }
+
+        func urlSession(_: URLSession, dataTask _: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void)
+        {
+            if let status = (response as? HTTPURLResponse)?.statusCode, status != 200 {
+                self.failed = true
+                self.result = .failure(Failure.http(status))
+                completionHandler(.cancel)
+                return
+            }
+            if response.expectedContentLength > self.maxBytes {
+                self.failed = true
+                self.result = .failure(Failure.invalid("response exceeds size limit"))
+                completionHandler(.cancel)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard !self.failed else { return }
+            if Int64(self.buffer.count) + Int64(data.count) > self.maxBytes {
+                self.failed = true
+                self.result = .failure(Failure.invalid("response exceeds size limit"))
+                dataTask.cancel()
+                return
+            }
+            self.buffer.append(data)
+        }
+
+        func urlSession(_: URLSession, task _: URLSessionTask, didCompleteWithError error: Error?) {
+            if !self.failed {
+                if let error { self.result = .failure(error) }
+                else { self.result = .success(self.buffer) }
+            }
+            self.done.signal()
+        }
+    }
+
+    private final class BoundedDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+        let maxBytes: Int64
+        let target: URL
+        let done = DispatchSemaphore(value: 0)
+        private(set) var result: Result<Void, Error> = .failure(Failure.invalid("no response"))
+        private var failed = false
+
+        init(maxBytes: Int64, target: URL) {
+            self.maxBytes = maxBytes
+            self.target = target
+        }
+
+        func urlSession(_: URLSession, task _: URLSessionTask, willPerformHTTPRedirection _: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void)
+        {
+            if let url = request.url, url.scheme?.lowercased() == "https", url.user == nil, url.password == nil {
+                completionHandler(request)
+            } else {
+                completionHandler(nil)
+            }
+        }
+
+        func urlSession(_: URLSession, downloadTask: URLSessionDownloadTask, didWriteData _: Int64,
+                        totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64)
+        {
+            guard !self.failed else { return }
+            if totalBytesWritten > self.maxBytes || totalBytesExpectedToWrite > self.maxBytes {
+                self.failed = true
+                self.result = .failure(Failure.invalid("bundle exceeds size limit"))
+                downloadTask.cancel()
+            }
+        }
+
+        func urlSession(_: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+            guard !self.failed else { return }
+            if let status = (downloadTask.response as? HTTPURLResponse)?.statusCode, status != 200 {
+                self.failed = true
+                self.result = .failure(Failure.http(status))
+                return
+            }
+            let size = ((try? FileManager.default.attributesOfItem(atPath: location.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            if size > self.maxBytes {
+                self.failed = true
+                self.result = .failure(Failure.invalid("bundle exceeds size limit"))
+                return
+            }
+            self.result = Result { try FileManager.default.moveItem(at: location, to: self.target) }
+        }
+
+        func urlSession(_: URLSession, task _: URLSessionTask, didCompleteWithError error: Error?) {
+            if !self.failed, let error { self.result = .failure(error) }
+            self.done.signal()
+        }
+    }
+
+    private static func makeSession(delegate: URLSessionDelegate) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 600
-        return URLSession(configuration: configuration)
-    }()
+        return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
 
     private func get(_ url: URL) throws -> Data {
-        var result: Result<Data, Error> = .failure(Failure.invalid("no response"))
-        let done = DispatchSemaphore(value: 0)
-        Self.session.dataTask(with: url) { data, response, error in
-            if let error { result = .failure(error) }
-            else if let status = (response as? HTTPURLResponse)?.statusCode, status != 200 { result = .failure(Failure.http(status)) }
-            else { result = .success(data ?? Data()) }
-            done.signal()
-        }.resume()
-        done.wait()
-        return try result.get()
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil else {
+            throw Failure.invalid("https URL required")
+        }
+        let delegate = BoundedDataDelegate(maxBytes: Self.maxMetadataBytes)
+        let session = Self.makeSession(delegate: delegate)
+        defer { session.finishTasksAndInvalidate() }
+        session.dataTask(with: url).resume()
+        delegate.done.wait()
+        return try delegate.result.get()
     }
 
     private func download(_ url: URL, to target: URL) throws {
-        var result: Result<Void, Error> = .failure(Failure.invalid("no response"))
-        let done = DispatchSemaphore(value: 0)
-        Self.session.downloadTask(with: url) { file, response, error in
-            if let error { result = .failure(error) }
-            else if let status = (response as? HTTPURLResponse)?.statusCode, status != 200 { result = .failure(Failure.http(status)) }
-            else if let file { result = Result { try FileManager.default.moveItem(at: file, to: target) } }
-            done.signal()
-        }.resume()
-        done.wait()
-        try result.get()
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil else {
+            throw Failure.invalid("https URL required")
+        }
+        let delegate = BoundedDownloadDelegate(maxBytes: Self.maxBundleBytes, target: target)
+        let session = Self.makeSession(delegate: delegate)
+        defer { session.finishTasksAndInvalidate() }
+        session.downloadTask(with: url).resume()
+        delegate.done.wait()
+        try delegate.result.get()
     }
 }

@@ -12,6 +12,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 /**
@@ -22,8 +23,13 @@ final class BackgroundUploadStore {
     static final String ROOT_DIR = "appshell-uploads";
     static final Pattern ID = Pattern.compile("[A-Za-z0-9_-]{1,64}");
     static final List<String> STATES = java.util.Arrays.asList("queued", "running", "succeeded", "failed", "cancelled");
+    private static final ConcurrentHashMap<String, Object> TASK_LOCKS = new ConcurrentHashMap<>();
 
     private BackgroundUploadStore() {}
+
+    static Object lockFor(String id) {
+        return TASK_LOCKS.computeIfAbsent(id, key -> new Object());
+    }
 
     static File root(File filesDir) {
         File root = new File(filesDir, ROOT_DIR);

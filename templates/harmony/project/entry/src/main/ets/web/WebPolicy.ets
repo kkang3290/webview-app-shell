@@ -23,9 +23,9 @@ function safePath(value: string): string | null {
   } catch { return null; }
 }
 
-function resourceResponse(file: WebFile | undefined, code: number, reason: string): WebResourceResponse {
+function resourceResponse(file: WebFile | undefined, code: number, reason: string, includeBody: boolean = true): WebResourceResponse {
   const response = new WebResourceResponse();
-  response.setResponseData(file ? $rawfile(file.resource) : '');
+  response.setResponseData(file && includeBody ? $rawfile(file.resource) : '');
   response.setResponseMimeType(file ? file.mime : 'text/plain');
   response.setResponseEncoding('utf-8');
   response.setResponseCode(code);
@@ -51,7 +51,7 @@ export function bundleResource(request: WebResourceRequest): WebResourceResponse
     file = WEB_FILES.find(entry => entry.path === '/index.html');
   }
   if (!file) return resourceResponse(undefined, 404, 'Not Found');
-  return resourceResponse(request.getRequestMethod() === 'HEAD' ? undefined : file, 200, 'OK');
+  return resourceResponse(file, 200, 'OK', request.getRequestMethod() !== 'HEAD');
 }
 
 export function bridgePermission(): string {

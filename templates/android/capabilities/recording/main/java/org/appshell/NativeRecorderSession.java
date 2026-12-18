@@ -285,22 +285,43 @@ final class NativeRecorderSession {
         format.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
         format.setInteger(MediaFormat.KEY_BIT_RATE, sampleRate >= 24000 ? 64000 : 32000);
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, sampleRate * FRAME_MS / 1000 * 2 * 4);
-        encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
-        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-        encoder.start();
-        muxer = new MediaMuxer(new File(dir, NativeRecorderStore.ARCHIVE_FILE).getAbsolutePath(),
-            MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+        MediaCodec createdEncoder = null;
+        try {
+            createdEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
+            createdEncoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            createdEncoder.start();
+            muxer = new MediaMuxer(new File(dir, NativeRecorderStore.ARCHIVE_FILE).getAbsolutePath(),
+                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            encoder = createdEncoder;
+        } catch (IOException | RuntimeException e) {
+            if (createdEncoder != null) {
+                try {
+                    createdEncoder.release();
+                } catch (RuntimeException ignored) {
+                    // Ignore release error during failed initialization.
+                }
+            }
+            encoder = null;
+            muxer = null;
+            throw e;
+        }
     }
 
     private void encode(byte[] data, int length) {
         if (encoder == null) return;
         int offset = 0;
-        while (offset < length) {
+        int stalled = 0;
+        while (offset < length && running) {
             int index = encoder.dequeueInputBuffer(10_000);
             if (index < 0) {
                 drainEncoder(false);
+                if (++stalled >= 100) {
+                    Log.w(TAG, "encoder input buffer stalled, dropping remaining frame");
+                    break;
+                }
                 continue;
             }
+            stalled = 0;
             ByteBuffer input = encoder.getInputBuffer(index);
             if (input == null) return;
             input.clear();

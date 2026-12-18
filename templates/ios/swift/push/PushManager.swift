@@ -10,9 +10,14 @@ final class PushManager: NSObject, UNUserNotificationCenterDelegate, Notificatio
     static let shared = PushManager()
     private static let consentKey = "appshell.push.consented"
 
+    private struct Waiter {
+        let id: UUID
+        let done: (Result<String, Error>) -> Void
+    }
+
     weak var plugin: PushPlugin?
     private(set) var token: String?
-    private var waiting: [(Result<String, Error>) -> Void] = []
+    private var waiting: [Waiter] = []
     private var launchNotification: [String: Any]?
 
     var consented: Bool {
@@ -29,7 +34,14 @@ final class PushManager: NSObject, UNUserNotificationCenterDelegate, Notificatio
     func register(_ done: @escaping (Result<String, Error>) -> Void) {
         DispatchQueue.main.async {
             if let token = self.token { return done(.success(token)) }
-            self.waiting.append(done)
+            let id = UUID()
+            self.waiting.append(Waiter(id: id, done: done))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self] in
+                guard let self, let index = self.waiting.firstIndex(where: { $0.id == id }) else { return }
+                let expired = self.waiting.remove(at: index)
+                expired.done(.failure(NSError(domain: "PushManager", code: -1001,
+                                              userInfo: [NSLocalizedDescriptionKey: "APNs registration timed out"])))
+            }
             UIApplication.shared.registerForRemoteNotifications()
         }
     }
@@ -40,7 +52,7 @@ final class PushManager: NSObject, UNUserNotificationCenterDelegate, Notificatio
             self.token = token
             let callbacks = self.waiting
             self.waiting.removeAll()
-            callbacks.forEach { $0(.success(token)) }
+            callbacks.forEach { $0.done(.success(token)) }
             self.plugin?.emit("token", PushPlugin.tokenResult(token))
         }
     }
@@ -49,13 +61,16 @@ final class PushManager: NSObject, UNUserNotificationCenterDelegate, Notificatio
         DispatchQueue.main.async {
             let callbacks = self.waiting
             self.waiting.removeAll()
-            callbacks.forEach { $0(.failure(error)) }
+            callbacks.forEach { $0.done(.failure(error)) }
         }
     }
 
     func takeLaunchNotification() -> [String: Any]? {
-        defer { self.launchNotification = nil }
-        return self.launchNotification
+        let take: () -> [String: Any]? = {
+            defer { self.launchNotification = nil }
+            return self.launchNotification
+        }
+        return Thread.isMainThread ? take() : DispatchQueue.main.sync(execute: take)
     }
 
     static func payload(_ notification: UNNotification) -> [String: Any] {
@@ -78,8 +93,11 @@ final class PushManager: NSObject, UNUserNotificationCenterDelegate, Notificatio
         guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
         var payload = Self.payload(response.notification)
         payload["openId"] = UUID().uuidString
-        self.launchNotification = payload
-        self.plugin?.emit("opened", payload)
+        let deliver = {
+            self.launchNotification = payload
+            self.plugin?.emit("opened", payload)
+        }
+        if Thread.isMainThread { deliver() } else { DispatchQueue.main.async(execute: deliver) }
     }
 
     // UNUserNotificationCenterDelegate（bridge 建好之前）

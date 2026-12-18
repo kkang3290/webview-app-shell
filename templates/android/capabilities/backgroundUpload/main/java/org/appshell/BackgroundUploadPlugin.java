@@ -19,8 +19,10 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.util.Arrays;
+import java.net.URI;
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -32,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 @CapacitorPlugin(name = "BackgroundUpload")
 public class BackgroundUploadPlugin extends Plugin {
     static final long MAX_INLINE_BYTES = 10L * 1024 * 1024;
+    static final int MAX_INLINE_BASE64_CHARS = 14_400_000;
     private static volatile BackgroundUploadPlugin current;
 
     @Override
@@ -78,16 +81,18 @@ public class BackgroundUploadPlugin extends Plugin {
             if (BackgroundUploadStore.recordFile(root, id).exists()) throw new IOException("upload " + id + " already exists");
             File source;
             if (file.has("data")) {
-                byte[] bytes = Base64.decode(file.getString("data"), Base64.DEFAULT);
+                String encoded = file.getString("data");
+                if (encoded == null || encoded.length() > MAX_INLINE_BASE64_CHARS) {
+                    throw new IOException("inline data is limited to 10 MiB; write a file and pass file.path");
+                }
+                byte[] bytes = Base64.decode(encoded, Base64.DEFAULT);
                 if (bytes.length > MAX_INLINE_BYTES) throw new IOException("inline data is limited to 10 MiB; write a file and pass file.path");
                 source = BackgroundUploadStore.stagedFile(root, id);
                 try (OutputStream out = new FileOutputStream(source)) {
                     out.write(bytes);
                 }
             } else {
-                File external = getContext().getExternalFilesDir(null);
-                source = BackgroundUploadStore.resolveSource(file.getString("path"), Arrays.asList(
-                    getContext().getFilesDir().getParentFile(), external == null ? null : external.getParentFile()));
+                source = BackgroundUploadStore.resolveSource(file.getString("path"), allowedRoots());
             }
             Properties record = new Properties();
             record.setProperty("id", id);
@@ -138,15 +143,21 @@ public class BackgroundUploadPlugin extends Plugin {
     public void cancel(PluginCall call) {
         String id = call.getString("id");
         try {
-            Properties record = BackgroundUploadStore.load(root(), id);
-            WorkManager.getInstance(getContext()).cancelUniqueWork(workName(id));
-            String state = record.getProperty("state");
-            if ("queued".equals(state) || "running".equals(state)) {
-                record.setProperty("state", "cancelled");
-                record.setProperty("finishedAt", BackgroundUploadStore.isoNow());
-                BackgroundUploadStore.save(root(), record);
-                dispatchState(record);
+            BackgroundUploadStore.checkId(id);
+            Properties record;
+            boolean notify = false;
+            synchronized (BackgroundUploadStore.lockFor(id)) {
+                record = BackgroundUploadStore.load(root(), id);
+                WorkManager.getInstance(getContext()).cancelUniqueWork(workName(id));
+                String state = record.getProperty("state");
+                if ("queued".equals(state) || "running".equals(state)) {
+                    record.setProperty("state", "cancelled");
+                    record.setProperty("finishedAt", BackgroundUploadStore.isoNow());
+                    BackgroundUploadStore.save(root(), record);
+                    notify = true;
+                }
             }
+            if (notify) dispatchState(record);
             call.resolve(toJs(record));
         } catch (IOException | IllegalArgumentException e) {
             call.reject(e.getMessage(), "NOT_FOUND");
@@ -158,17 +169,35 @@ public class BackgroundUploadPlugin extends Plugin {
     public void remove(PluginCall call) {
         String id = call.getString("id");
         try {
-            Properties record = BackgroundUploadStore.load(root(), id);
-            String state = record.getProperty("state");
-            if ("queued".equals(state) || "running".equals(state)) {
-                call.reject("cancel the upload before removing it", "BUSY");
-                return;
+            BackgroundUploadStore.checkId(id);
+            synchronized (BackgroundUploadStore.lockFor(id)) {
+                Properties record = BackgroundUploadStore.load(root(), id);
+                String state = record.getProperty("state");
+                if ("queued".equals(state) || "running".equals(state)) {
+                    call.reject("cancel the upload before removing it", "BUSY");
+                    return;
+                }
+                BackgroundUploadStore.delete(root(), id);
             }
-            BackgroundUploadStore.delete(root(), id);
             call.resolve();
         } catch (IOException | IllegalArgumentException e) {
             call.reject(e.getMessage(), "NOT_FOUND");
         }
+    }
+
+    private List<File> allowedRoots() {
+        List<File> roots = new ArrayList<>();
+        File[] bases = new File[] {
+            getContext().getFilesDir(),
+            getContext().getNoBackupFilesDir(),
+            getContext().getCacheDir(),
+        };
+        for (File base : bases) {
+            if (base == null) continue;
+            roots.add(new File(base, "appshell-recordings"));
+            roots.add(new File(base, "appshell-files"));
+        }
+        return roots;
     }
 
     private boolean debuggable() {
@@ -177,9 +206,20 @@ public class BackgroundUploadPlugin extends Plugin {
 
     /** 正式包只收 https；Debug 包额外允许本机回环的 http，便于对着本机测试服务联调。 */
     static boolean allowedUrl(String url, boolean debuggable) {
-        if (url == null) return false;
-        if (url.startsWith("https://")) return true;
-        return debuggable && (url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:"));
+        if (url == null || url.isEmpty()) return false;
+        try {
+            URI uri = URI.create(url);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null || host.isEmpty() || uri.getRawUserInfo() != null) return false;
+            if ("https".equalsIgnoreCase(scheme)) return true;
+            if (debuggable && "http".equalsIgnoreCase(scheme)) {
+                return ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host)) && uri.getPort() > 0;
+            }
+            return false;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     static JSObject toJs(Properties record) {

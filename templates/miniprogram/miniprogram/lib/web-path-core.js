@@ -5,7 +5,8 @@ export function validateMiniProgramPath(value) {
   // Keep the original path boundary: an encoded ?/# must not hide encoded traversal.
   let pathname = value.split(/[?#]/, 1)[0]
   for (let depth = 0; depth < 16; depth += 1) {
-    if (!decoded.startsWith('/') || decoded.startsWith('//') || /[\\\u0000- \u007f-\u009f]/.test(decoded)) return false
+    if (depth === 0 && /\s/.test(decoded)) return false
+    if (!decoded.startsWith('/') || decoded.startsWith('//') || /[\\\u0000-\u001f\u007f-\u009f]/.test(decoded)) return false
     if (pathname.split('/').some(segment => segment === '.' || segment === '..')) return false
     if (!decoded.includes('%')) return true
     try {

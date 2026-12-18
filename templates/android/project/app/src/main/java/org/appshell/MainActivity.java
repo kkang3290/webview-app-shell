@@ -51,6 +51,9 @@ public class MainActivity extends BridgeActivity {
         }
         StatusBarThemePlugin.configureOverlay(this, getBridge());
         publishLauncherShortcuts();
+        if (savedInstanceState == null) {
+            openShortcut(getIntent());
+        }
 
         // Tab 是应用根页，不能按 WebView 历史退回已关闭的子页。
         // 子页仍正常出栈，根页沿用双击退到桌面、保留录音进程。
@@ -140,7 +143,7 @@ public class MainActivity extends BridgeActivity {
         String localUrl = getBridge().getLocalUrl();
         webView.post(() -> {
             String currentUrl = webView.getUrl();
-            if (currentUrl == null || webView.getProgress() < 100 || !currentUrl.startsWith(localUrl)) {
+            if (currentUrl == null || webView.getProgress() < 100 || !isSameOrigin(currentUrl, localUrl)) {
                 webView.loadUrl(localUrl + path);
                 return;
             }
@@ -149,6 +152,19 @@ public class MainActivity extends BridgeActivity {
                 null
             );
         });
+    }
+
+    static boolean isSameOrigin(String url, String localUrl) {
+        if (url == null || localUrl == null) return false;
+        try {
+            URI current = URI.create(url);
+            URI local = URI.create(localUrl);
+            return local.getScheme() != null && local.getAuthority() != null
+                && local.getScheme().equals(current.getScheme())
+                && local.getAuthority().equals(current.getAuthority());
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
     }
 
     static String shortcutPath(String path, AppShellConfig.Shortcut[] shortcuts) {
@@ -165,13 +181,9 @@ public class MainActivity extends BridgeActivity {
      * 写 "id" 表示带这个参数就是子页，写 "tab=facts" 表示参数取这个值才是子页。
      */
     static boolean isRootPage(String url, String localUrl, AppShellConfig.RootPage[] rootPages) {
-        if (url == null || localUrl == null) return false;
+        if (!isSameOrigin(url, localUrl)) return false;
         try {
             URI current = URI.create(url);
-            URI local = URI.create(localUrl);
-            if (local.getScheme() == null || local.getAuthority() == null
-                || !local.getScheme().equals(current.getScheme())
-                || !local.getAuthority().equals(current.getAuthority())) return false;
             String path = current.getRawPath();
             String[] query = current.getRawQuery() == null ? new String[0] : current.getRawQuery().split("&");
             for (AppShellConfig.RootPage page : rootPages) {

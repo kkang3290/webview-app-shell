@@ -98,12 +98,27 @@ export class HarmonyBridge {
         throw new BridgeError('UNSUPPORTED_METHOD', 'Unknown Permissions method');
       }
       this.options(options, ['names']);
-      if (!Array.isArray(options.names) || options.names.length > 5 || options.names.some(name =>
-        !['microphone', 'camera', 'notifications', 'photos', 'location'].includes(name))) {
+      if (!Array.isArray(options.names) || options.names.length === 0 || options.names.length > 5) {
         throw new BridgeError('INVALID_ARGUMENT', 'Invalid permission names');
       }
-      if (request.method === 'request' && options.names.includes('microphone')) await this.microphone.request();
-      return this.microphone.statuses();
+      const knownNames: string[] = ['microphone', 'camera', 'notifications', 'photos', 'location'];
+      const declaredNames: string[] = MICROPHONE_ENABLED ? ['microphone'] : [];
+      const requested: string[] = [];
+      for (const name of options.names) {
+        if (typeof name !== 'string' || !knownNames.includes(name)) {
+          throw new BridgeError('INVALID_ARGUMENT', 'Invalid permission names');
+        }
+        if (!declaredNames.includes(name)) {
+          throw new BridgeError('INVALID_ARGUMENT', `${name} is not declared`);
+        }
+        if (!requested.includes(name)) requested.push(name);
+      }
+      if (request.method === 'request' && requested.includes('microphone')) await this.microphone.request();
+      const result: Record<string, string> = {};
+      for (const name of requested) {
+        if (name === 'microphone') result[name] = this.microphone.status().microphone;
+      }
+      return result;
     }
     if (request.plugin === 'WebRecording') {
       if (!RECORDING_ENABLED) throw new BridgeError('UNSUPPORTED', 'WebRecording plugin is disabled');

@@ -27,10 +27,11 @@ class ScreenCaptureService : Service(), ConnectChecker {
         @Volatile var state = "stopped"
             set(value) { val changed = field != value; field = value; if (changed) ScreenCapturePlugin.stateChanged(value) }
         const val CHANNEL = "appshell-screen-capture"
+        const val REPLAY_DIR = "appshell-screen-replay"
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var recorder: ScreenReplayController? = null
-    private val replayRoot by lazy {File(noBackupFilesDir,"screen-replay")}
+    private val replayRoot by lazy { File(noBackupFilesDir, REPLAY_DIR) }
     private var stream: ScreenRtmpStream? = null
     /** Lowers the encoder bitrate to what the uplink actually delivers; see [ScreenUplinkGuard] for the hard bound. */
     private var bitrateAdapter: BitrateAdapter? = null

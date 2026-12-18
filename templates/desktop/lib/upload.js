@@ -11,6 +11,8 @@ const crypto = require('node:crypto')
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/
 const MAX_INLINE_BYTES = 10 * 1024 * 1024
+const MAX_INLINE_BASE64_CHARS = Math.ceil(MAX_INLINE_BYTES / 3) * 4
+const REQUEST_TIMEOUT_MS = 60_000
 const MAX_ATTEMPTS = 8
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled'])
 
@@ -34,16 +36,36 @@ function validHeaderName(name) {
   return /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/.test(name) && !['content-length', 'host'].includes(name.toLowerCase())
 }
 
-/** 只允许 App 自己数据目录里的文件：页面不能借上传把别处的文件带出去。 */
-function resolveSource(file, allowedRoot) {
-  const resolved = fs.realpathSync(path.resolve(file))
-  const root = fs.realpathSync(allowedRoot)
-  if (!resolved.startsWith(root + path.sep)) throw new Error('file must be inside the app data directory')
-  if (!fs.statSync(resolved).isFile()) throw new Error('file not found')
+/** 只允许 App 允许的子目录里的文件：页面不能借上传把别处的文件带出去。 */
+function resolveSource(file, allowed) {
+  const roots = (Array.isArray(allowed) ? allowed : [allowed]).filter(Boolean)
+  let resolved
+  try {
+    resolved = fs.realpathSync(path.resolve(file))
+  } catch {
+    throw new Error('file not found')
+  }
+  const inside = roots.some(candidate => {
+    try {
+      const realRoot = fs.realpathSync(candidate)
+      return resolved.startsWith(realRoot + path.sep)
+    } catch {
+      return false
+    }
+  })
+  if (!inside) throw new Error('file must be inside the app data directory')
+  let stat
+  try {
+    stat = fs.statSync(resolved)
+  } catch {
+    throw new Error('file not found')
+  }
+  if (!stat.isFile()) throw new Error('file not found')
   return resolved
 }
 
-function createUploader({ root, allowedRoot, debug, guard, emit }) {
+function createUploader({ root, allowedRoot, allowedRoots, debug, guard, emit }) {
+  const allowed = allowedRoots ?? allowedRoot
   const timers = new Map()
   const running = new Map()
 
@@ -79,11 +101,20 @@ function createUploader({ root, allowedRoot, debug, guard, emit }) {
 
   function attempt(record) {
     return new Promise(resolve => {
-      const url = new URL(record.url)
-      const total = fs.statSync(record.source).size
+      let url
+      let total
+      try {
+        url = new URL(record.url)
+        total = fs.statSync(record.source).size
+      } catch (error) {
+        resolve({ error })
+        return
+      }
       const client = url.protocol === 'https:' ? https : http
+      const input = fs.createReadStream(record.source)
       const request = client.request(url, { method: record.method, headers: { ...record.headers, 'content-length': total } }, response => {
         response.resume()
+        response.on('error', error => resolve({ error }))
         response.on('end', () => {
           const headers = {}
           for (const [name, value] of Object.entries(response.headers)) {
@@ -92,11 +123,19 @@ function createUploader({ root, allowedRoot, debug, guard, emit }) {
           resolve({ status: response.statusCode, headers })
         })
       })
-      running.set(record.id, request)
-      request.on('error', error => resolve({ error }))
+      const abort = reason => {
+        input.destroy()
+        request.destroy(reason)
+      }
+      running.set(record.id, { request, input, abort })
+      request.setTimeout(REQUEST_TIMEOUT_MS, () => abort(new Error('upload timeout')))
+      request.on('close', () => input.destroy())
+      request.on('error', error => {
+        input.destroy()
+        resolve({ error })
+      })
       let sent = 0
       let last = 0
-      const input = fs.createReadStream(record.source)
       input.on('data', chunk => {
         sent += chunk.length
         const now = Date.now()
@@ -168,20 +207,29 @@ function createUploader({ root, allowedRoot, debug, guard, emit }) {
     let source
     let staged = false
     if (typeof file.data === 'string') {
+      if (file.data.length > MAX_INLINE_BASE64_CHARS) {
+        throw new Error('inline data is limited to 10 MiB; write a file and pass file.path')
+      }
       const bytes = Buffer.from(file.data, 'base64')
       if (bytes.length > MAX_INLINE_BYTES) throw new Error('inline data is limited to 10 MiB; write a file and pass file.path')
       source = path.join(root, `${id}.bin`)
       await fsp.writeFile(source, bytes)
       staged = true
     } else if (typeof file.path === 'string') {
-      source = resolveSource(file.path, allowedRoot)
+      source = resolveSource(file.path, allowed)
     } else {
       throw new Error('file must be { path } or { data }')
+    }
+    let total
+    try {
+      total = fs.statSync(source).size
+    } catch {
+      throw new Error('file not found')
     }
     const record = {
       id, url: options.url, method: options.method, headers, source, staged,
       label: typeof options.label === 'string' ? options.label : '', state: 'queued', sent: 0,
-      total: fs.statSync(source).size, attempts: 0, responseHeaders: {}, createdAt: new Date().toISOString(),
+      total, attempts: 0, responseHeaders: {}, createdAt: new Date().toISOString(),
     }
     await save(record)
     schedule(id, 0)
@@ -208,7 +256,7 @@ function createUploader({ root, allowedRoot, debug, guard, emit }) {
     const record = await load(id)
     clearTimeout(timers.get(id))
     timers.delete(id)
-    running.get(id)?.destroy(new Error('cancelled'))
+    running.get(id)?.abort(new Error('cancelled'))
     if (!TERMINAL.has(record.state)) await update(record, { state: 'cancelled' })
     return view(record)
   })
@@ -237,7 +285,7 @@ function createUploader({ root, allowedRoot, debug, guard, emit }) {
     },
     stop() {
       for (const timer of timers.values()) clearTimeout(timer)
-      for (const request of running.values()) request.destroy(new Error('app quitting'))
+      for (const active of running.values()) active.abort(new Error('app quitting'))
     },
   }
 }

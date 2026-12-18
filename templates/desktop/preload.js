@@ -53,6 +53,7 @@ function inputType(label) {
 
 const recorderEvents = emitter()
 let recording = null
+let starting = false
 let currentInputId = null
 
 async function listInputs() {
@@ -100,11 +101,12 @@ function attachSource(stream) {
   })
 }
 
-function detachSource() {
-  recording.source?.disconnect()
-  recording.stream?.getTracks().forEach(track => track.stop())
-  recording.source = null
-  recording.stream = null
+function detachSource(session = recording) {
+  if (!session) return
+  session.source?.disconnect()
+  session.stream?.getTracks().forEach(track => track.stop())
+  session.source = null
+  session.stream = null
 }
 
 // 段与原件片段按产生顺序串行交给主进程：并发 invoke 会乱序。
@@ -133,64 +135,87 @@ function publish(samples) {
 
 const NativeRecorder = {
   async start({ sampleRate, chunkMs, label, inputId }) {
-    if (recording) throw new Error('a recording is already active')
-    const stream = await openStream(inputId)
-    let began
+    if (recording || starting) throw new Error('a recording is already active')
+    starting = true
+    let stream = null
+    let began = null
+    let context = null
+    let processor = null
+    let mediaRecorder = null
     try {
+      stream = await openStream(inputId)
       began = await invoke('appshell:recorder:begin', { sampleRate, chunkMs, label })
-    } catch (error) {
-      stream.getTracks().forEach(track => track.stop())
-      throw error
-    }
-    // AudioContext 按目标采样率创建，Chromium 负责重采样；静音增益节点只为让处理节点持续工作。
-    const context = new AudioContext({ sampleRate })
-    const processor = context.createScriptProcessor(4096, 1, 1)
-    const mute = context.createGain()
-    mute.gain.value = 0
-    processor.connect(mute).connect(context.destination)
-    // 原件单声道：麦克风本来就是单声道，双声道只会让文件大一倍。
-    const archiveDestination = context.createMediaStreamDestination()
-    archiveDestination.channelCount = 1
-    archiveDestination.channelCountMode = 'explicit'
-    const chunkFrames = Math.round((sampleRate * chunkMs) / 1000)
-    recording = {
-      sessionId: began.sessionId, filePath: began.filePath, sampleRate, context, processor, archiveDestination,
-      buffer: new Int16Array(chunkFrames), filled: 0, seq: 0, publishedMs: 0, state: 'recording', tail: Promise.resolve(),
-    }
-    currentInputId = inputId ?? null
-    processor.onaudioprocess = event => {
-      if (!recording || recording.state !== 'recording') return
-      const input = event.inputBuffer.getChannelData(0)
-      for (let i = 0; i < input.length; i++) {
-        const sample = Math.max(-1, Math.min(1, input[i]))
-        recording.buffer[recording.filled++] = sample < 0 ? sample * 0x8000 : sample * 0x7fff
-        if (recording.filled === recording.buffer.length) {
-          void publish(recording.buffer.slice())
-          recording.filled = 0
+      // AudioContext 按目标采样率创建，Chromium 负责重采样；静音增益节点只为让处理节点持续工作。
+      context = new AudioContext({ sampleRate })
+      processor = context.createScriptProcessor(4096, 1, 1)
+      const mute = context.createGain()
+      mute.gain.value = 0
+      processor.connect(mute).connect(context.destination)
+      // 原件单声道：麦克风本来就是单声道，双声道只会让文件大一倍。
+      const archiveDestination = context.createMediaStreamDestination()
+      archiveDestination.channelCount = 1
+      archiveDestination.channelCountMode = 'explicit'
+      const chunkFrames = Math.round((sampleRate * chunkMs) / 1000)
+      recording = {
+        sessionId: began.sessionId, filePath: began.filePath, sampleRate, context, processor, archiveDestination,
+        buffer: new Int16Array(chunkFrames), filled: 0, seq: 0, publishedMs: 0, state: 'recording', tail: Promise.resolve(),
+      }
+      currentInputId = inputId ?? null
+      processor.onaudioprocess = event => {
+        if (!recording || recording.state !== 'recording') return
+        const input = event.inputBuffer.getChannelData(0)
+        for (let i = 0; i < input.length; i++) {
+          const sample = Math.max(-1, Math.min(1, input[i]))
+          recording.buffer[recording.filled++] = sample < 0 ? sample * 0x8000 : sample * 0x7fff
+          if (recording.filled === recording.buffer.length) {
+            void publish(recording.buffer.slice())
+            recording.filled = 0
+          }
         }
       }
+      attachSource(stream)
+      // 原件：从同一个 AudioContext 出一路给 MediaRecorder，换麦克风时原件不中断。
+      mediaRecorder = new MediaRecorder(archiveDestination.stream, { mimeType: 'audio/webm;codecs=opus' })
+      mediaRecorder.ondataavailable = event => {
+        const session = recording
+        if (!session || event.data.size === 0) return
+        void enqueue(async () => {
+          const data = new Uint8Array(await event.data.arrayBuffer())
+          await invoke('appshell:recorder:archive', { sessionId: session.sessionId, data })
+        })
+      }
+      mediaRecorder.start(1000)
+      recording.mediaRecorder = mediaRecorder
+      recorderEvents.emit('state', { state: 'recording', reason: 'started', sessionId: began.sessionId, lastSeq: 0 })
+      return { state: 'recording', sessionId: began.sessionId, lastSeq: 0, durationMs: 0, sampleRate, interruptions: 0, filePath: began.filePath }
+    } catch (error) {
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+        try { mediaRecorder.stop() } catch {}
+      }
+      if (recording) {
+        detachSource(recording)
+        recording = null
+      } else {
+        stream?.getTracks().forEach(track => track.stop())
+      }
+      try { processor?.disconnect() } catch {}
+      if (context) await context.close().catch(() => {})
+      if (began) {
+        await invoke('appshell:recorder:finish', { sessionId: began.sessionId }).catch(() => {})
+        await invoke('appshell:recorder:discard', { sessionId: began.sessionId }).catch(() => {})
+      }
+      throw error
+    } finally {
+      starting = false
     }
-    attachSource(stream)
-    // 原件：从同一个 AudioContext 出一路给 MediaRecorder，换麦克风时原件不中断。
-    const mediaRecorder = new MediaRecorder(archiveDestination.stream, { mimeType: 'audio/webm;codecs=opus' })
-    mediaRecorder.ondataavailable = event => {
-      const session = recording
-      if (!session || event.data.size === 0) return
-      void enqueue(async () => {
-        const data = new Uint8Array(await event.data.arrayBuffer())
-        await invoke('appshell:recorder:archive', { sessionId: session.sessionId, data })
-      })
-    }
-    mediaRecorder.start(1000)
-    recording.mediaRecorder = mediaRecorder
-    recorderEvents.emit('state', { state: 'recording', reason: 'started', sessionId: began.sessionId, lastSeq: 0 })
-    return { state: 'recording', sessionId: began.sessionId, lastSeq: 0, durationMs: 0, sampleRate, interruptions: 0, filePath: began.filePath }
   },
 
   async pause() {
     if (!recording) throw new Error('no active recording')
-    recording.mediaRecorder.pause()
-    await recording.context.suspend()
+    if (recording.mediaRecorder && recording.mediaRecorder.state !== 'inactive' && recording.mediaRecorder.state !== 'paused') {
+      recording.mediaRecorder.pause()
+    }
+    if (recording.context.state === 'running') await recording.context.suspend()
     setState('paused', 'requested')
     return NativeRecorder.getStatus()
   },
@@ -202,7 +227,9 @@ const NativeRecorder = {
       attachSource(await openStream(currentInputId))
     }
     await recording.context.resume()
-    recording.mediaRecorder.resume()
+    if (recording.mediaRecorder && recording.mediaRecorder.state !== 'inactive' && recording.mediaRecorder.state === 'paused') {
+      recording.mediaRecorder.resume()
+    }
     setState('recording', 'resumed')
     return NativeRecorder.getStatus()
   },
@@ -211,16 +238,25 @@ const NativeRecorder = {
     if (!recording) throw new Error('no active recording')
     const session = recording
     session.state = 'stopping'
-    await new Promise(resolve => {
-      session.mediaRecorder.addEventListener('stop', resolve, { once: true })
-      session.mediaRecorder.stop()
-    })
-    if (session.filled > 0) void publish(session.buffer.slice(0, session.filled))
-    await session.tail
-    detachSource()
-    session.processor.disconnect()
-    await session.context.close()
-    recording = null
+    try {
+      if (session.mediaRecorder && session.mediaRecorder.state !== 'inactive') {
+        await new Promise(resolve => {
+          session.mediaRecorder.addEventListener('stop', resolve, { once: true })
+          try {
+            session.mediaRecorder.stop()
+          } catch {
+            resolve()
+          }
+        })
+      }
+      if (session.filled > 0) void publish(session.buffer.slice(0, session.filled))
+      await session.tail
+    } finally {
+      detachSource(session)
+      try { session.processor.disconnect() } catch {}
+      await session.context.close().catch(() => {})
+      if (recording === session) recording = null
+    }
     const summary = await invoke('appshell:recorder:finish', { sessionId: session.sessionId })
     recorderEvents.emit('state', { state: 'idle', reason: 'stopped' })
     return summary

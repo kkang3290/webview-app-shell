@@ -64,6 +64,8 @@ final class BackgroundUploadPlugin: CAPPlugin, CAPBridgedPlugin, BackgroundUploa
         do {
             try self.manager.remove(id)
             call.resolve()
+        } catch let error as BackgroundUploadManager.RemoveError {
+            call.reject(error.localizedDescription, error == .notFound ? "NOT_FOUND" : "BUSY")
         } catch {
             call.reject(error.localizedDescription, "BUSY")
         }

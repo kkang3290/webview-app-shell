@@ -42,7 +42,7 @@
         @objc func start(_ call: CAPPluginCall) {
             self.queue.async {
                 let lifecycle = self.lifecycle
-                AVAudioApplication.requestRecordPermission { granted in
+                let handle: (Bool) -> Void = { granted in
                     self.queue.async {
                         guard lifecycle == self.lifecycle else { call.reject("Capture was cancelled", "AbortError"); return }
                         guard granted else { call.reject("Microphone permission denied", "NotAllowedError"); return }
@@ -56,6 +56,11 @@
                             call.reject("Native microphone could not start: \(error.localizedDescription)", "NotReadableError")
                         }
                     }
+                }
+                if #available(iOS 17.0, *) {
+                    AVAudioApplication.requestRecordPermission(completionHandler: handle)
+                } else {
+                    AVAudioSession.sharedInstance().requestRecordPermission(handle)
                 }
             }
         }

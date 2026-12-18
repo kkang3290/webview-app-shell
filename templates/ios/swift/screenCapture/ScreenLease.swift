@@ -51,12 +51,38 @@ enum ScreenLeaseStore {
         return directory.appendingPathComponent(name)
     }
     static func write<T: Encodable>(_ value: T, _ name: String) throws {
-        try JSONEncoder().encode(value).write(to: file(name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let target = try file(name)
+        let data = try JSONEncoder().encode(value)
+        var coordinationError: NSError?
+        var writeError: Error?
+        NSFileCoordinator().coordinate(writingItemAt: target, options: .forReplacing, error: &coordinationError) { url in
+            do {
+                try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            } catch {
+                writeError = error
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        if let writeError { throw writeError }
     }
     static func read<T: Decodable>(_ type: T.Type, _ name: String) throws -> T {
-        try JSONDecoder().decode(type, from: Data(contentsOf: file(name)))
+        let target = try file(name)
+        var coordinationError: NSError?
+        var readResult: Result<Data, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: target, options: [], error: &coordinationError) { url in
+            readResult = Result { try Data(contentsOf: url) }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let data = try readResult?.get() else { throw URLError(.cannotOpenFile) }
+        return try JSONDecoder().decode(type, from: data)
     }
-    static func remove(_ name: String) { if let url = try? file(name) { try? FileManager.default.removeItem(at: url) } }
+    static func remove(_ name: String) {
+        guard let target = try? file(name) else { return }
+        var coordinationError: NSError?
+        NSFileCoordinator().coordinate(writingItemAt: target, options: .forDeleting, error: &coordinationError) { url in
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
     static func status(_ id: String, _ state: String) { try? write(ScreenStatus(state: state, timestamp: Date()), "\(id).state") }
     static func stopped(_ id: String) -> Bool { (try? read(Bool.self, "\(id).stop")) == true }
 }

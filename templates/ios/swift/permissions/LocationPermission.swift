@@ -4,7 +4,7 @@ import CoreLocation
 final class LocationPermission: NSObject, ShellPermission, CLLocationManagerDelegate {
     let name = "location"
     private let manager = CLLocationManager()
-    private var pending: ((String) -> Void)?
+    private var pending: [(String) -> Void] = []
 
     override init() {
         super.init()
@@ -26,13 +26,31 @@ final class LocationPermission: NSObject, ShellPermission, CLLocationManagerDele
     }
 
     func request(_ done: @escaping (String) -> Void) {
-        self.pending = done
-        self.manager.requestWhenInUseAuthorization()
+        let start = {
+            let status = self.manager.authorizationStatus
+            if status != .notDetermined {
+                done(Self.state(status))
+                return
+            }
+            let shouldRequest = self.pending.isEmpty
+            self.pending.append(done)
+            if shouldRequest {
+                self.manager.requestWhenInUseAuthorization()
+            }
+        }
+        if Thread.isMainThread { start() } else { DispatchQueue.main.async(execute: start) }
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        guard manager.authorizationStatus != .notDetermined, let done = self.pending else { return }
-        self.pending = nil
-        done(Self.state(manager.authorizationStatus))
+        let status = manager.authorizationStatus
+        guard status != .notDetermined else { return }
+        let finish = {
+            guard !self.pending.isEmpty else { return }
+            let callbacks = self.pending
+            self.pending.removeAll()
+            let resolved = Self.state(status)
+            callbacks.forEach { $0(resolved) }
+        }
+        if Thread.isMainThread { finish() } else { DispatchQueue.main.async(execute: finish) }
     }
 }

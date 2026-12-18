@@ -58,11 +58,12 @@ public class BackgroundUploadWorker extends Worker {
             return Result.retry();
         }
         long total = source.length();
-        update(root, record, "running", null);
+        if (!update(root, record, "running", null)) return Result.success();
         HttpURLConnection connection = null;
         try {
             connection = (HttpURLConnection) new URL(record.getProperty("url")).openConnection();
             connection.setRequestMethod(record.getProperty("method"));
+            connection.setInstanceFollowRedirects(false);
             connection.setDoOutput(true);
             connection.setConnectTimeout(30_000);
             connection.setReadTimeout(120_000);
@@ -85,6 +86,7 @@ public class BackgroundUploadWorker extends Worker {
                     }
                 }
             }
+            if (isStopped()) return Result.success();
             int status = connection.getResponseCode();
             record.setProperty("status", Integer.toString(status));
             record.setProperty("sent", Long.toString(sent));
@@ -100,6 +102,7 @@ public class BackgroundUploadWorker extends Worker {
             }
             return retryOrFail(root, record, "HTTP " + status, BackgroundUploadStore.retryable(status));
         } catch (IOException e) {
+            if (isStopped()) return Result.success();
             Log.w(TAG, "upload " + id + " failed", e);
             return retryOrFail(root, record, e.getClass().getSimpleName() + ": " + e.getMessage(), true);
         } finally {
@@ -120,24 +123,33 @@ public class BackgroundUploadWorker extends Worker {
         int attempt = Integer.parseInt(record.getProperty("attempts", "0")) + 1;
         record.setProperty("attempts", Integer.toString(attempt));
         if (retryable && attempt < MAX_ATTEMPTS) {
-            update(root, record, "queued", error);
-            return Result.retry();
+            return update(root, record, "queued", error) ? Result.retry() : Result.success();
         }
-        update(root, record, "failed", error);
-        return Result.failure();
+        return update(root, record, "failed", error) ? Result.failure() : Result.success();
     }
 
-    private void update(File root, Properties record, String state, String error) {
-        record.setProperty("state", state);
-        if (error == null) record.remove("error");
-        else record.setProperty("error", error);
-        if ("succeeded".equals(state) || "failed".equals(state)) record.setProperty("finishedAt", BackgroundUploadStore.isoNow());
-        try {
-            BackgroundUploadStore.save(root, record);
-        } catch (IOException e) {
-            Log.w(TAG, "record write failed", e);
+    private boolean update(File root, Properties record, String state, String error) {
+        String id = record.getProperty("id");
+        synchronized (BackgroundUploadStore.lockFor(id)) {
+            if (isStopped()) return false;
+            try {
+                Properties current = BackgroundUploadStore.load(root, id);
+                if ("cancelled".equals(current.getProperty("state"))) return false;
+            } catch (IOException e) {
+                return false;
+            }
+            record.setProperty("state", state);
+            if (error == null) record.remove("error");
+            else record.setProperty("error", error);
+            if ("succeeded".equals(state) || "failed".equals(state)) record.setProperty("finishedAt", BackgroundUploadStore.isoNow());
+            try {
+                BackgroundUploadStore.save(root, record);
+            } catch (IOException e) {
+                Log.w(TAG, "record write failed", e);
+            }
         }
         BackgroundUploadPlugin.dispatchState(record);
+        return true;
     }
 
     private void progress(String id, long sent, long total) {

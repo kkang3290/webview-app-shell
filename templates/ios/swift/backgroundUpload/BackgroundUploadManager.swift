@@ -43,6 +43,7 @@ final class BackgroundUploadManager: NSObject, URLSessionDataDelegate {
     static let shared = BackgroundUploadManager()
     static let maxAttempts = 8
     static let maxInlineBytes = 10 * 1024 * 1024
+    static let maxInlineBase64Chars = 14_400_000
 
     weak var listener: BackgroundUploadListener?
     private var completionHandler: (() -> Void)?
@@ -128,7 +129,8 @@ final class BackgroundUploadManager: NSObject, URLSessionDataDelegate {
 
     /// 正式包只收 https；Debug 包额外允许本机回环 http，便于对着本机测试服务联调。
     static func allowedURL(_ raw: String) -> URL? {
-        guard let url = URL(string: raw), let scheme = url.scheme, let host = url.host else { return nil }
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(), let host = url.host,
+              url.user == nil, url.password == nil else { return nil }
         if scheme == "https" { return url }
         #if DEBUG
             if scheme == "http", ["127.0.0.1", "localhost"].contains(host), url.port != nil { return url }
@@ -146,14 +148,20 @@ final class BackgroundUploadManager: NSObject, URLSessionDataDelegate {
         Self.home.appendingPathComponent(relative)
     }
 
-    /// 只允许 App 自己容器里的文件，网页不能借上传把别处的文件带出去。
+    /// 只允许 App 允许的媒体/文件子目录里的文件，防止页面借上传读取 Preferences / Cookies / uploads 元数据。
     static func allowedSource(_ path: String) -> URL? {
         let file = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
-        let home = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.resolvingSymlinksInPath()
-        guard file.path.hasPrefix(home.path + "/"),
-              FileManager.default.fileExists(atPath: file.path)
-        else { return nil }
-        return file
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: file.path, isDirectory: &isDir), !isDir.boolValue else { return nil }
+        let bases: [FileManager.SearchPathDirectory] = [.applicationSupportDirectory, .documentDirectory, .cachesDirectory]
+        for baseDir in bases {
+            guard let base = FileManager.default.urls(for: baseDir, in: .userDomainMask).first else { continue }
+            for subdir in ["appshell-recordings", "appshell-files"] {
+                let root = base.appendingPathComponent(subdir, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+                if file.path.hasPrefix(root.path + "/") { return file }
+            }
+        }
+        return nil
     }
 
     static func now() -> String {
@@ -167,6 +175,17 @@ final class BackgroundUploadManager: NSObject, URLSessionDataDelegate {
     struct UploadError: LocalizedError {
         let errorDescription: String?
         init(_ message: String) { self.errorDescription = message }
+    }
+
+    enum RemoveError: LocalizedError, Equatable {
+        case notFound
+        case busy
+        var errorDescription: String? {
+            switch self {
+            case .notFound: "unknown upload"
+            case .busy: "cancel the upload before removing it"
+            }
+        }
     }
 
     func enqueue(id: String, url: String, method: String, headers: [String: String], label: String,
@@ -186,6 +205,9 @@ final class BackgroundUploadManager: NSObject, URLSessionDataDelegate {
             let source: URL
             var staged = false
             if let inlineData {
+                guard inlineData.utf8.count <= Self.maxInlineBase64Chars else {
+                    throw UploadError("inline data is limited to 10 MiB; write a file and pass file.path")
+                }
                 guard let bytes = Data(base64Encoded: inlineData) else { throw UploadError("file.data must be base64") }
                 guard bytes.count <= Self.maxInlineBytes else {
                     throw UploadError("inline data is limited to 10 MiB; write a file and pass file.path")
@@ -248,8 +270,8 @@ final class BackgroundUploadManager: NSObject, URLSessionDataDelegate {
 
     func remove(_ id: String) throws {
         try self.queue.sync {
-            guard let record = self.load(id) else { throw UploadError("unknown upload") }
-            if ["queued", "running"].contains(record.state) { throw UploadError("cancel the upload before removing it") }
+            guard let record = self.load(id) else { throw RemoveError.notFound }
+            if ["queued", "running"].contains(record.state) { throw RemoveError.busy }
             try? FileManager.default.removeItem(at: self.recordURL(id))
             if record.staged { try? FileManager.default.removeItem(at: Self.resolve(record.source)) }
         }

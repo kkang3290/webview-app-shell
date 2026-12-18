@@ -29,7 +29,7 @@ class ScreenCapturePlugin : Plugin() {
     private val main = Handler(Looper.getMainLooper())
     private var pending: Pending? = null
     private var generation = 0
-    private val replayRoot by lazy { File(context.noBackupFilesDir, "appshell-screen-replay") }
+    private val replayRoot by lazy { File(context.noBackupFilesDir, ScreenCaptureService.REPLAY_DIR) }
 
     override fun load() {
         current = this

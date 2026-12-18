@@ -10,6 +10,7 @@ const { fixDuration } = require('./webm')
 
 function createRecorder({ root, guard }) {
   let active = null // { id, dir, meta, blocker, archive }
+  let starting = false
 
   async function persist() {
     await store.writeMeta(active.dir, active.meta)
@@ -21,23 +22,34 @@ function createRecorder({ root, guard }) {
   }
 
   guard.handle('appshell:recorder:begin', async ({ sampleRate, chunkMs, label }) => {
-    if (active) throw new Error('a recording is already active')
+    if (active || starting) throw new Error('a recording is already active')
     if (![8000, 16000, 24000, 48000].includes(sampleRate)) throw new Error('sampleRate must be 8000, 16000, 24000 or 48000')
     if (!Number.isInteger(chunkMs) || chunkMs < 200 || chunkMs > 5000) throw new Error('chunkMs must be 200..5000')
-    const { id, dir } = await store.createSession(root)
-    active = {
-      id,
-      dir,
-      // 录音期间不让系统睡眠挂起应用（屏幕可以关）。
-      blocker: powerSaveBlocker.start('prevent-app-suspension'),
-      archive: await fsp.open(path.join(dir, store.ARCHIVE_FILE), 'a'),
-      meta: {
-        sessionId: id, label: typeof label === 'string' ? label : '', state: 'recording', lastSeq: 0, sampleRate,
+    starting = true
+    let dir = null
+    let archive = null
+    let blocker = null
+    try {
+      const created = await store.createSession(root)
+      dir = created.dir
+      archive = await fsp.open(path.join(dir, store.ARCHIVE_FILE), 'a')
+      const meta = {
+        sessionId: created.id, label: typeof label === 'string' ? label : '', state: 'recording', lastSeq: 0, sampleRate,
         startedAt: new Date().toISOString(), durationMs: 0, interruptions: 0,
-      },
+      }
+      await store.writeMeta(dir, meta)
+      // 录音期间不让系统睡眠挂起应用（屏幕可以关）；文件与元数据落盘成功后再开启，避免泄漏。
+      blocker = powerSaveBlocker.start('prevent-app-suspension')
+      active = { id: created.id, dir, blocker, archive, meta }
+      return { sessionId: created.id, filePath: path.join(dir, store.ARCHIVE_FILE) }
+    } catch (error) {
+      if (blocker !== null) powerSaveBlocker.stop(blocker)
+      if (archive) await archive.close().catch(() => {})
+      if (dir) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {})
+      throw error
+    } finally {
+      starting = false
     }
-    await persist()
-    return { sessionId: id, filePath: path.join(dir, store.ARCHIVE_FILE) }
   })
 
   guard.handle('appshell:recorder:chunk', async ({ sessionId, seq, pcm }) => {

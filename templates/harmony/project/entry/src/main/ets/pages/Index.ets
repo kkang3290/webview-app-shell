@@ -4,7 +4,7 @@ import { HarmonyBridge } from '../web/HarmonyBridge';
 import { bridgePermission, bundleResource, trustedUrl } from '../web/WebPolicy';
 import { selectWebFiles, WebFiles } from '../web/WebFiles';
 import { BRIDGE_SCRIPT } from '../generated/BridgeScript';
-import { WEB_ORIGIN } from '../generated/WebBundle';
+import { ERROR_TITLE, RETRY_LABEL, WEB_ORIGIN } from '../generated/WebBundle';
 
 @Entry
 @Component
@@ -51,14 +51,18 @@ struct Index {
         .fileAccess(false).mixedMode(MixedMode.None).multiWindowAccess(false)
         .javaScriptProxy({ object: this.bridge, name: 'appshellNative', methodList: ['getInfo', 'postMessage'],
           controller: this.controller, permission: bridgePermission() })
+        .javaScriptOnDocumentStart([{ script: BRIDGE_SCRIPT, scriptRules: [WEB_ORIGIN] }])
         .onControllerAttached(() => {
           this.controller.setDownloadDelegate(this.files.downloads);
-          this.controller.runJavaScript(BRIDGE_SCRIPT).catch(() => {});
         })
         .onInterceptRequest(event => bundleResource(event.request)!)
         .onPermissionRequest(event => { this.requestMicrophone(event.request); })
         .onMicrophoneCaptureStateChange(event => { this.bridge.captureChanged(event.newState); })
-        .onShowFileSelector(event => { selectWebFiles(this.context, event, () => this.bridge.isCurrent(this.bridge.currentGeneration())); return true; })
+        .onShowFileSelector(event => {
+          const generation = this.bridge.currentGeneration();
+          selectWebFiles(this.context, event, () => this.bridge.isCurrent(generation));
+          return true;
+        })
         .onOverrideUrlLoading(request => {
           const target = request.getRequestUrl();
           if (trustedUrl(target)) return false;
@@ -66,13 +70,14 @@ struct Index {
           if (request.isRequestGesture() && /^https:\/\//.test(target)) this.context.openLink(target).catch(() => {});
           return true;
         })
+        .onPageBegin(() => { this.bridge.pageChanged(); })
         .onRenderExited(() => { this.bridge.pageChanged(); this.failed = true; })
         .onErrorReceive(event => { if (event.request.isMainFrame()) { this.bridge.pageChanged(); this.failed = true; } })
         .onPageEnd(() => { this.failed = false; });
       if (this.failed) {
         Column({ space: 16 }) {
-          Text('Unable to open the application').fontSize(18);
-          Button('Retry').onClick(() => { this.failed = false; this.controller.loadUrl(`${WEB_ORIGIN}/`); });
+          Text(ERROR_TITLE).fontSize(18);
+          Button(RETRY_LABEL).onClick(() => { this.failed = false; this.controller.loadUrl(`${WEB_ORIGIN}/`); });
         }.width('100%').height('100%').justifyContent(FlexAlign.Center)
       }
     }.width('100%').height('100%');

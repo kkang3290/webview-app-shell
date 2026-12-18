@@ -73,7 +73,8 @@ function normalizeSpec(spec, { fromMain }) {
 
 function readJson(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'))
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
   } catch {
     return {}
   }
@@ -130,7 +131,7 @@ function createWindowManager(deps) {
     const display = (spec.displayId && screen.getAllDisplays().find(d => String(d.id) === spec.displayId))
       || screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
     const overlay = spec.kind === 'overlay'
-    const remembered = spec.rememberBounds ? saved[spec.id] : null
+    const remembered = spec.rememberBounds && Object.hasOwn(saved, spec.id) ? saved[spec.id] : null
     const bounds = overlay ? display.bounds : remembered ?? placeBounds(spec.bounds, display.workArea)
     const win = new BrowserWindow({
       ...bounds,
@@ -152,7 +153,10 @@ function createWindowManager(deps) {
         preload: deps.preload,
         contextIsolation: true,
         nodeIntegration: false,
+        nodeIntegrationInSubFrames: false,
         sandbox: true,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
         backgroundThrottling: false,
         devTools: deps.debug,
         additionalArguments: [deps.capabilitiesArg, `--appshell-window-id=${spec.id}`],
@@ -220,7 +224,16 @@ function createWindowManager(deps) {
       })
       guard.handle('appshell:windows:setBounds', ({ id, bounds }) => {
         const win = get(id)
-        const target = { ...win.getBounds(), ...bounds }
+        if (!bounds || typeof bounds !== 'object') throw new Error('bounds 必须是对象')
+        const target = { ...win.getBounds() }
+        for (const key of ['x', 'y', 'width', 'height']) {
+          if (bounds[key] === undefined) continue
+          if (typeof bounds[key] !== 'number' || !Number.isFinite(bounds[key])) throw new Error(`bounds.${key} 必须是有限数字`)
+          target[key] = Math.round(bounds[key])
+        }
+        if (target.width <= 0 || target.height <= 0 || target.width > 4000 || target.height > 4000) {
+          throw new Error('bounds.width 和 bounds.height 必须是 1~4000 的正数')
+        }
         // 按目标位置所在的显示器夹住：拖动可以换屏，但窗口不会整个跑出屏幕
         const display = deps.electron.screen.getDisplayMatching(target)
         win.setBounds(clampToArea(placeBounds(target, display.workArea), display.workArea))

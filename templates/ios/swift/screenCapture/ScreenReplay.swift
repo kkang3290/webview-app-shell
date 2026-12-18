@@ -50,7 +50,15 @@ actor ScreenReplayUploads {
             let file = try ScreenLeaseStore.file(clip.filename)
             if !FileManager.default.fileExists(atPath: file.path) { continue }
             try await upload(journal.credentials, clip: clip, file: file, final: nil)
-            try FileManager.default.removeItem(at: file)
+            var coordinationError: NSError?
+            var removeError: Error?
+            NSFileCoordinator().coordinate(writingItemAt: file, options: .forDeleting, error: &coordinationError) { url in
+                if FileManager.default.fileExists(atPath: url.path) {
+                    do { try FileManager.default.removeItem(at: url) } catch { removeError = error }
+                }
+            }
+            if let coordinationError { throw coordinationError }
+            if let removeError { throw removeError }
         }
         // Re-read: the recorder can append a new durable clip while HTTP is in flight.
         journal = try ScreenLeaseStore.read(ScreenReplayJournal.self, name)
@@ -69,6 +77,14 @@ actor ScreenReplayUploads {
               let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
         for name in names where name.hasSuffix(".archive.json") {
             let id = String(name.dropLast(".archive.json".count))
+            // 广播扩展还在活跃心跳时，由扩展自己排空分段，避免主 App 与扩展并发操作同一份回放目录。
+            if let journal = try? ScreenLeaseStore.read(ScreenReplayJournal.self, name),
+               !journal.complete,
+               let status = try? ScreenLeaseStore.read(ScreenStatus.self, "\(id).state"),
+               status.currentState(waitingForBroadcast: false) == "sharing" || status.currentState(waitingForBroadcast: false) == "requesting"
+            {
+                continue
+            }
             try? await drain(id)
         }
     }

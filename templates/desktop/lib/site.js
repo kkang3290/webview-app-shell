@@ -12,6 +12,7 @@ const crypto = require('node:crypto')
 
 const NONCE_COOKIE = 'appshell_site_nonce'
 const PORT_FILENAME = 'appshell-site-port'
+const PROXY_TIMEOUT_MS = 30_000
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -37,9 +38,27 @@ const MIME = {
   '.webmanifest': 'application/manifest+json',
 }
 
+function parseRequestPath(url) {
+  if (typeof url !== 'string' || !url.startsWith('/')) return null
+  try {
+    const parsed = new URL(url, 'http://local')
+    if (parsed.origin !== 'http://local') return null
+    return parsed.pathname
+  } catch {
+    return null
+  }
+}
+
 function isApiPath(url, apiPrefix) {
-  if (!url) return false
-  const pathname = url.split('?')[0]
+  const rawPathname = parseRequestPath(url)
+  if (!rawPathname) return false
+  let decoded
+  try {
+    decoded = decodeURIComponent(rawPathname)
+  } catch {
+    return false
+  }
+  const pathname = path.posix.normalize(decoded)
   return pathname === apiPrefix || pathname.startsWith(`${apiPrefix}/`)
 }
 
@@ -102,7 +121,7 @@ function proxyOptions(req, target) {
   return {
     protocol: target.protocol,
     hostname: target.hostname,
-    port: target.port || 443,
+    port: target.port || (target.protocol === 'http:' ? 80 : 443),
     method: req.method,
     path: req.url,
     headers,
@@ -110,14 +129,23 @@ function proxyOptions(req, target) {
 }
 
 function proxyHttp(req, res, target) {
-  const upstream = https.request(proxyOptions(req, target), response => {
+  const client = target.protocol === 'http:' ? http : https
+  const upstream = client.request(proxyOptions(req, target), response => {
+    response.on('error', error => res.destroy(error))
     res.writeHead(response.statusCode || 502, sanitizeResponseHeaders(response.headers))
     response.pipe(res)
   })
+  upstream.setTimeout(PROXY_TIMEOUT_MS, () => upstream.destroy(new Error('upstream timeout')))
+  res.on('close', () => { if (!res.writableEnded) upstream.destroy() })
+  req.on('aborted', () => upstream.destroy())
   upstream.on('error', error => {
     // 断网、VPN 掉线是常态：回 502 交给页面的错误处理，不能把进程带崩。
-    if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' })
-    res.end(`上游不可达：${error.message}`)
+    if (!res.headersSent) {
+      res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end(`上游不可达：${error.message}`)
+    } else {
+      res.destroy(error)
+    }
   })
   req.pipe(upstream)
 }
@@ -128,9 +156,15 @@ function noDelay(stream) {
 
 // WebSocket：实时转写这类长连接走 API 前缀；漏了升级转发，表现是「一直连不上」。
 function proxyUpgrade(req, socket, head, target) {
-  const upstream = https.request(proxyOptions(req, target))
+  const client = target.protocol === 'http:' ? http : https
+  const upstream = client.request(proxyOptions(req, target))
+  let upgraded = false
+  upstream.setTimeout(PROXY_TIMEOUT_MS, () => upstream.destroy(new Error('upstream timeout')))
+  socket.on('close', () => { if (!upgraded) upstream.destroy() })
   upstream.end()
   upstream.on('upgrade', (response, upstreamSocket, upstreamHead) => {
+    upgraded = true
+    upstream.setTimeout(0)
     socket.write(`HTTP/1.1 ${response.statusCode} ${response.statusMessage}\r\n${serializeHeaders(response.headers)}\r\n\r\n`)
     if (upstreamHead.length) socket.unshift(upstreamHead)
     if (head.length) upstreamSocket.unshift(head)
@@ -139,11 +173,14 @@ function proxyUpgrade(req, socket, head, target) {
     upstreamSocket.pipe(socket)
     socket.pipe(upstreamSocket)
     upstreamSocket.on('error', () => socket.destroy())
+    upstreamSocket.on('close', () => socket.destroy())
     socket.on('error', () => upstreamSocket.destroy())
+    socket.on('close', () => upstreamSocket.destroy())
   })
   // 上游拒绝升级（鉴权失败等）：把它的 HTTP 响应原样回给页面，页面能看到真实状态码。
   upstream.on('response', response => {
     socket.write(`HTTP/1.1 ${response.statusCode} ${response.statusMessage}\r\n${serializeHeaders(response.headers)}\r\n\r\n`)
+    response.on('error', () => socket.destroy())
     response.pipe(socket)
   })
   upstream.on('error', () => socket.destroy())
@@ -156,6 +193,27 @@ async function statFile(file) {
   } catch {
     return null
   }
+}
+
+function streamFile(filePath, status, headers, res) {
+  const stream = fs.createReadStream(filePath)
+  res.on('close', () => stream.destroy())
+  stream.on('error', error => {
+    if (!res.headersSent) {
+      res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('Web 资源不可用')
+    } else {
+      res.destroy(error)
+    }
+  })
+  stream.once('open', () => {
+    if (res.destroyed) {
+      stream.destroy()
+      return
+    }
+    res.writeHead(status, headers)
+    stream.pipe(res)
+  })
 }
 
 async function serveStatic(req, res, webRoot) {
@@ -185,12 +243,11 @@ async function serveStatic(req, res, webRoot) {
   const file = await safeFile(resolved)
   if (file) {
     // 带内容 hash 的 /assets/ 长缓存，index.html 等不缓存（与 nginx 的分档一致）。
-    res.writeHead(200, {
+    streamFile(file.path, 200, {
       'content-type': MIME[path.extname(resolved).toLowerCase()] || 'application/octet-stream',
       'content-length': file.stat.size,
       'cache-control': pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
-    })
-    fs.createReadStream(file.path).pipe(res)
+    }, res)
     return
   }
   // 缺失的 hash 资源回 404，不走 SPA fallback：否则 HTML 被当 JS 解析，报错与真实原因无关。
@@ -205,13 +262,16 @@ async function serveStatic(req, res, webRoot) {
     res.end('没有找到可用的 Web 产物')
     return
   }
-  res.writeHead(200, { 'content-type': MIME['.html'], 'cache-control': 'no-cache' })
-  fs.createReadStream(index.path).pipe(res)
+  streamFile(index.path, 200, { 'content-type': MIME['.html'], 'cache-control': 'no-cache' }, res)
 }
 
 /** `<prefix>/web-bundle-{status,apply,ready}`：供页面查询、启用和确认热更新。 */
 function handleWebBundle(req, res, webBundles) {
-  const pathname = new URL(req.url, 'http://local').pathname
+  const pathname = parseRequestPath(req.url)
+  if (pathname === null) {
+    res.writeHead(400).end()
+    return true
+  }
   const json = (status, body) => {
     const text = JSON.stringify(body)
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(text), 'cache-control': 'no-cache' })
@@ -222,10 +282,18 @@ function handleWebBundle(req, res, webBundles) {
     return true
   }
   if (pathname === `${webBundles.prefix}/web-bundle-apply` && req.method === 'POST') {
+    if (typeof webBundles.isMainWindowRequest === 'function' && !webBundles.isMainWindowRequest(req)) {
+      json(403, { ok: false })
+      return true
+    }
     void webBundles.apply().then(ok => json(ok ? 200 : 409, { ok }), () => json(500, { ok: false }))
     return true
   }
   if (pathname === `${webBundles.prefix}/web-bundle-ready` && req.method === 'POST') {
+    if (typeof webBundles.isMainWindowRequest === 'function' && !webBundles.isMainWindowRequest(req)) {
+      res.writeHead(403).end()
+      return true
+    }
     void webBundles.confirmReady().then(() => res.writeHead(204).end(), () => res.writeHead(500).end())
     return true
   }
@@ -267,8 +335,13 @@ async function startLocalSite({ webRoot, apiPath, apiTarget, userDataDir, webBun
       res.end('本地站点只服务本应用的窗口（缺少启动口令）')
       return
     }
+    const reqPathname = parseRequestPath(req.url)
+    if (reqPathname === null) {
+      res.writeHead(400).end()
+      return
+    }
     // 热更新端点在启动口令之后：同一把 nonce 保护它们
-    if (desktopInfo && (req.url || '').split('?')[0] === desktopInfo.path) {
+    if (desktopInfo && reqPathname === desktopInfo.path) {
       const text = JSON.stringify(desktopInfo.body)
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(text), 'cache-control': 'no-cache' })
       res.end(text)

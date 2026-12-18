@@ -20,15 +20,29 @@ public class WXEntryActivity extends Activity implements IWXAPIEventHandler {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        api = WXAPIFactory.createWXAPI(this, getString(R.string.wechat_app_id), false);
-        api.handleIntent(getIntent(), this);
+        try {
+            api = WXAPIFactory.createWXAPI(this, getString(R.string.wechat_app_id), true);
+            handleWechatIntent(getIntent());
+        } catch (RuntimeException ignored) {
+            finish();
+        }
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        api.handleIntent(intent, this);
+        handleWechatIntent(intent);
+    }
+
+    private void handleWechatIntent(Intent intent) {
+        try {
+            if (api != null && intent != null) api.handleIntent(intent, this);
+        } catch (RuntimeException ignored) {
+            // Invalid external intents cannot settle an active auth flow.
+        } finally {
+            finish();
+        }
     }
 
     @Override
@@ -41,5 +55,17 @@ public class WXEntryActivity extends Activity implements IWXAPIEventHandler {
         // 分享回调不能交给登录插件，否则会把进行中的授权误判为异常响应。
         if (response instanceof SendAuth.Resp) WechatAuthPlugin.handleResponse(response);
         finish();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (api != null) {
+            try {
+                api.detach();
+            } catch (RuntimeException ignored) {
+                // Ignore SDK detach exceptions during teardown.
+            }
+        }
+        super.onDestroy();
     }
 }

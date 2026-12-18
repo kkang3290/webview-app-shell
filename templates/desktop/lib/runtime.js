@@ -30,8 +30,8 @@ function storageHandler(file) {
 }
 
 function registerRuntime({ guard, config, userData }) {
+  let jobs = null
   if (config.runtime.capabilities?.includes('backgroundJobs')) {
-    let jobs
     const initialize = () => {
       try { jobs = require('./jobs').createJobs(userData, config.runtime) } catch { /* 保留损坏的记录，其他能力仍然可用。 */ }
     }
@@ -83,6 +83,11 @@ function registerRuntime({ guard, config, userData }) {
       guard.handle('appshell:plugin:' + name + ':' + method,
         (data, { windowId }) => handlers[method](data, { windowId, userData }))
     }
+  }
+  return {
+    stop() {
+      jobs?.stop()
+    },
   }
 }
 

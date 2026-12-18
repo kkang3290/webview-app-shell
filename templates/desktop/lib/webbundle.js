@@ -14,12 +14,17 @@ const crypto = require('node:crypto')
 const fsp = require('node:fs/promises')
 const https = require('node:https')
 const path = require('node:path')
+const { Readable } = require('node:stream')
 const zlib = require('node:zlib')
 
 const MANIFEST_FILE = 'appshell-build.json'
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
 const REQUEST_TIMEOUT_MS = 30_000
 const MAX_BOOT_ATTEMPTS = 2
+const MAX_METADATA_BYTES = 64 * 1024
+const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
+const MAX_DECOMPRESSED_BYTES = 150 * 1024 * 1024
+const MAX_TAR_ENTRIES = 4096
 
 const { atomicWrite } = require('./store')
 const { isVersion, isNewerVersion, compatible } = require('./update-policy')
@@ -63,22 +68,59 @@ async function readState(file) {
   }
 }
 
-function collect(stream) {
+function collect(stream, maxBytes = MAX_ARCHIVE_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = []
-    stream.on('data', chunk => chunks.push(chunk))
-    stream.on('end', () => resolve(Buffer.concat(chunks)))
-    stream.on('error', reject)
+    let total = 0
+    let settled = false
+    const fail = error => {
+      if (settled) return
+      settled = true
+      stream.destroy()
+      reject(error)
+    }
+    stream.on('data', chunk => {
+      total += chunk.length
+      if (total > maxBytes) {
+        fail(new Error(`响应体超过限制（${maxBytes} 字节）`))
+        return
+      }
+      chunks.push(chunk)
+    })
+    stream.on('end', () => {
+      if (settled) return
+      settled = true
+      resolve(Buffer.concat(chunks, total))
+    })
+    stream.on('error', fail)
   })
 }
 
-function download(url, redirects = 0) {
+function download(url, redirects = 0, maxBytes = MAX_ARCHIVE_BYTES) {
+  let parsed
+  try {
+    parsed = new URL(url)
+  } catch {
+    return Promise.reject(new Error('下载地址无效'))
+  }
+  if (parsed.protocol !== 'https:') return Promise.reject(new Error('仅允许 https 下载地址'))
   return new Promise((resolve, reject) => {
-    const req = https.get(url, res => {
+    const req = https.get(parsed, res => {
       const status = res.statusCode ?? 0
       if (status >= 300 && status < 400 && res.headers.location && redirects < 3) {
         res.resume()
-        resolve(download(new URL(res.headers.location, url).toString(), redirects + 1))
+        let next
+        try {
+          next = new URL(res.headers.location, parsed)
+        } catch {
+          reject(new Error('重定向地址无效'))
+          return
+        }
+        if (next.protocol !== 'https:') {
+          reject(new Error('不允许重定向降级到非 https 地址'))
+          return
+        }
+        resolve(download(next.toString(), redirects + 1, maxBytes))
         return
       }
       if (status !== 200) {
@@ -86,7 +128,13 @@ function download(url, redirects = 0) {
         reject(new Error(`下载返回 ${status}`))
         return
       }
-      collect(res).then(resolve, reject)
+      const contentLength = Number(res.headers['content-length'])
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        res.resume()
+        reject(new Error(`响应体超过限制（${maxBytes} 字节）`))
+        return
+      }
+      collect(res, maxBytes).then(resolve, reject)
     })
     req.setTimeout(REQUEST_TIMEOUT_MS, () => req.destroy(new Error('下载超时')))
     req.on('error', reject)
@@ -95,7 +143,9 @@ function download(url, redirects = 0) {
 
 async function fetchSha256(url, get = download) {
   try {
-    const token = (await get(url)).toString('utf8').trim().split(/\s+/)[0] ?? ''
+    const body = get === download ? await download(url, 0, MAX_METADATA_BYTES) : await get(url)
+    if (body.length > MAX_METADATA_BYTES) return null
+    const token = body.toString('utf8').trim().split(/\s+/)[0] ?? ''
     return /^[0-9a-fA-F]{64}$/.test(token) ? token.toLowerCase() : null
   } catch {
     return null
@@ -129,7 +179,7 @@ function fetchLatest({ apiTarget, apiPath, latestPath }) {
         resolve(null)
         return
       }
-      collect(res).then(body => resolve(parseLatest(body)), () => resolve(null))
+      collect(res, MAX_METADATA_BYTES).then(body => resolve(parseLatest(body)), () => resolve(null))
     })
     req.setTimeout(REQUEST_TIMEOUT_MS, () => req.destroy(new Error('检查更新超时')))
     req.on('error', () => resolve(null))
@@ -153,19 +203,59 @@ function readString(buffer, start, length) {
   return slice.subarray(0, end === -1 ? length : end).toString('utf8').trim()
 }
 
+function gunzipBounded(archive, maxBytes = MAX_DECOMPRESSED_BYTES) {
+  return new Promise((resolve, reject) => {
+    const source = Readable.from(function* () {
+      for (let i = 0; i < archive.length; i += 65536) {
+        yield archive.subarray(i, Math.min(i + 65536, archive.length))
+      }
+    }())
+    const gunzip = zlib.createGunzip()
+    const chunks = []
+    let total = 0
+    let settled = false
+    const fail = error => {
+      if (settled) return
+      settled = true
+      source.destroy()
+      gunzip.destroy()
+      reject(error)
+    }
+    source.on('error', fail)
+    gunzip.on('error', fail)
+    gunzip.on('data', chunk => {
+      total += chunk.length
+      if (total > maxBytes) {
+        fail(new Error(`解压后体积超过限制（${maxBytes} 字节）`))
+        return
+      }
+      chunks.push(chunk)
+    })
+    gunzip.on('end', () => {
+      if (settled) return
+      settled = true
+      resolve(Buffer.concat(chunks, total))
+    })
+    source.pipe(gunzip)
+  })
+}
+
 /**
- * 极简 ustar 解包（发布端用 `tar --format=ustar` 打包）。遇到长名扩展（GNU 'L' / pax 'x' 'g'）直接报错：
- * 静默跳过会得到一个缺文件的「成功」解压。条目越出目标目录也报错。
+ * 极简 ustar 解包（发布端用 `tar --format=ustar` 打包）。遇到长名扩展（GNU 'L' / pax 'x' 'g'）
+ * 或符号/硬链接条目（'1' / '2'）直接报错：静默跳过会得到一个缺文件的「成功」解压。条目越出目标目录也报错。
  */
 async function extractTarGz(archive, destDir) {
-  const tar = zlib.gunzipSync(archive)
+  const tar = await gunzipBounded(archive, MAX_DECOMPRESSED_BYTES)
   await fsp.rm(destDir, { recursive: true, force: true })
   await fsp.mkdir(destDir, { recursive: true })
   const root = path.resolve(destDir)
   let offset = 0
+  let entries = 0
+  let totalBytes = 0
   while (offset + 512 <= tar.length) {
     const header = tar.subarray(offset, offset + 512)
     if (header.every(byte => byte === 0)) break
+    if (++entries > MAX_TAR_ENTRIES) throw new Error(`tar 条目数量超过限制（${MAX_TAR_ENTRIES}）`)
     const name = readString(header, 0, 100)
     const prefix = readString(header, 345, 155)
     const fullName = prefix ? `${prefix}/${name}` : name
@@ -173,7 +263,10 @@ async function extractTarGz(archive, destDir) {
     const type = String.fromCharCode(header[156] ?? 0)
     offset += 512
     if (Number.isNaN(size) || size < 0 || offset + size > tar.length) throw new Error(`tar 条目损坏：${fullName}`)
+    if (type === '1' || type === '2') throw new Error(`tar 不允许链接条目（${type}）：${fullName}`)
     if (type === 'L' || type === 'x' || type === 'g') throw new Error(`tar 含不支持的扩展条目（${type}），发布端必须用 --format=ustar`)
+    totalBytes += size
+    if (totalBytes > MAX_DECOMPRESSED_BYTES) throw new Error(`解压后体积超过限制（${MAX_DECOMPRESSED_BYTES} 字节）`)
     const out = path.resolve(destDir, fullName)
     if (out !== root && !out.startsWith(root + path.sep)) throw new Error(`非法 tar 条目：${fullName}`)
     if (type === '5') await fsp.mkdir(out, { recursive: true })

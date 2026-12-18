@@ -34,7 +34,16 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
             finishBroadcastWithError(NSError(domain: "AppShellScreen", code: 2, userInfo: [NSLocalizedDescriptionKey: AppShellScreenConfig.startInAppMessage]))
         }
     }
-    override func broadcastFinished() { if let publisher { Task { await publisher.stop(state: "stopped") } }; publisher = nil }
+    override func broadcastFinished() {
+        guard let active = publisher else { return }
+        publisher = nil
+        let done = DispatchSemaphore(value: 0)
+        Task {
+            await active.stop(state: "stopped")
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 2)
+    }
     override func broadcastPaused() { if let publisher { Task { await publisher.stop(state: "stopped") } } }
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         guard sampleBufferType == .video, let publisher else { return }

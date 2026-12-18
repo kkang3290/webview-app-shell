@@ -55,9 +55,6 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
-    if (shell.kotlin) {
-        kotlinOptions { jvmTarget = '21' }
-    }
     testOptions {
         // 插件单测会碰到 android.util.Log 等；不打桩直接抛异常，测试里看不出真正的问题
         unitTests.returnDefaultValues = true
@@ -76,8 +73,16 @@ android {
     buildTypes {
         release {
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             signingConfig hasSigningConfig ? signingConfigs.release : null
+        }
+    }
+}
+
+if (shell.kotlin) {
+    kotlin {
+        compilerOptions {
+            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
         }
     }
 }

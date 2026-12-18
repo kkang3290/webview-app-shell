@@ -64,7 +64,7 @@ final class NativeRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let label = call.getString("label") ?? ""
         let inputId = call.getString("inputId")
-        AVAudioApplication.requestRecordPermission { granted in
+        Self.requestRecordPermission { granted in
             guard granted else {
                 call.reject("microphone permission denied", "PERMISSION_DENIED")
                 return
@@ -187,10 +187,11 @@ final class NativeRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func discard(_ call: CAPPluginCall) {
         guard let id = call.getString("sessionId") else { return call.reject("sessionId is required") }
+        let normalized = id.uppercased()
         self.queue.async {
-            if self.session?.id == id { return call.reject("stop the recording before discarding it", "BUSY") }
+            if self.session?.id.uppercased() == normalized { return call.reject("stop the recording before discarding it", "BUSY") }
             do {
-                try FileManager.default.removeItem(at: try Self.sessionDirectory(id))
+                try FileManager.default.removeItem(at: try Self.sessionDirectory(normalized))
                 call.resolve()
             } catch {
                 call.reject(error.localizedDescription, "NOT_FOUND")
@@ -343,12 +344,29 @@ final class NativeRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
         try audio.setActive(true)
     }
 
+    static func requestRecordPermission(_ done: @escaping (Bool) -> Void) {
+        if #available(iOS 17.0, *) {
+            AVAudioApplication.requestRecordPermission(completionHandler: done)
+        } else {
+            AVAudioSession.sharedInstance().requestRecordPermission(done)
+        }
+    }
+
     static func microphoneState() -> String {
-        switch AVAudioApplication.shared.recordPermission {
-        case .granted: "granted"
-        case .undetermined: "prompt"
-        case .denied: "denied"
-        @unknown default: "unknown"
+        if #available(iOS 17.0, *) {
+            switch AVAudioApplication.shared.recordPermission {
+            case .granted: "granted"
+            case .undetermined: "prompt"
+            case .denied: "denied"
+            @unknown default: "unknown"
+            }
+        } else {
+            switch AVAudioSession.sharedInstance().recordPermission {
+            case .granted: "granted"
+            case .undetermined: "prompt"
+            case .denied: "denied"
+            @unknown default: "unknown"
+            }
         }
     }
 
@@ -358,10 +376,11 @@ final class NativeRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     static func sessionDirectory(_ id: String) throws -> URL {
-        guard UUID(uuidString: id) != nil else {
+        guard let uuid = UUID(uuidString: id) else {
             throw NSError(domain: "NativeRecorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "invalid sessionId"])
         }
-        let directory = Self.storageRoot().appendingPathComponent(id, isDirectory: true)
+        let normalized = uuid.uuidString.uppercased()
+        let directory = Self.storageRoot().appendingPathComponent(normalized, isDirectory: true)
         guard FileManager.default.fileExists(atPath: directory.path) else {
             throw NSError(domain: "NativeRecorder", code: 2, userInfo: [NSLocalizedDescriptionKey: "unknown session \(id)"])
         }
@@ -389,7 +408,8 @@ final class RecorderSession {
     private var framesWritten: Int64 = 0
     private var interruptions = 0
     private var archive: AVAudioFile?
-    private(set) var isRunning = false
+    private var _isRunning = false
+    var isRunning: Bool { self.queue.sync { self._isRunning } }
 
     private init(id: String, directory: URL, sampleRate: Double, chunkMs: Int, label: String,
                  onChunk: @escaping ([String: Any]) -> Void) throws
@@ -445,7 +465,7 @@ final class RecorderSession {
 
     private func snapshot() -> [String: Any] {
         [
-            "state": self.isRunning ? "recording" : "paused",
+            "state": self._isRunning ? "recording" : "paused",
             "sessionId": self.id,
             "lastSeq": self.lastSeq,
             "durationMs": Int(Double(self.framesWritten) / self.sampleRate * 1000),
@@ -469,29 +489,31 @@ final class RecorderSession {
         }
         self.engine.prepare()
         try self.engine.start()
-        self.isRunning = true
-        self.queue.sync { try? self.writeMeta(state: "recording") }
+        self.queue.sync {
+            self._isRunning = true
+            try? self.writeMeta(state: "recording")
+        }
     }
 
     func pauseEngine() {
         guard self.isRunning else { return }
         self.engine.inputNode.removeTap(onBus: 0)
         self.engine.stop()
-        self.isRunning = false
         self.queue.sync {
+            self._isRunning = false
             self.flush()
             try? self.writeMeta(state: "paused")
         }
     }
 
     func markInterrupted() {
-        self.interruptions += 1
         if self.isRunning {
             self.engine.inputNode.removeTap(onBus: 0)
             self.engine.stop()
-            self.isRunning = false
         }
         self.queue.sync {
+            self.interruptions += 1
+            self._isRunning = false
             self.flush()
             try? self.writeMeta(state: "interrupted")
         }
@@ -501,7 +523,7 @@ final class RecorderSession {
         if self.isRunning {
             self.engine.inputNode.removeTap(onBus: 0)
             self.engine.stop()
-            self.isRunning = false
+            self.queue.sync { self._isRunning = false }
         }
         self.engine = AVAudioEngine()
         try self.startEngine()
@@ -572,7 +594,7 @@ final class RecorderSession {
         let file = self.directory.appendingPathComponent(String(format: "chunk-%08d.pcm", seq))
         // 先落盘再推事件：Web 收不到（JS 被挂起）也能事后补拉。
         try? pcm.write(to: file, options: .atomic)
-        try? self.writeMeta(state: self.isRunning ? "recording" : "paused")
+        try? self.writeMeta(state: self._isRunning ? "recording" : "paused")
         self.onChunk([
             "sessionId": self.id, "seq": seq, "startMs": startMs, "durationMs": durationMs,
             "sampleRate": Int(self.sampleRate), "level": Self.level(pcm), "data": pcm.base64EncodedString(),
