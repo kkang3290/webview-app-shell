@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "bridgeVersion": 1,
+  "name": "Echo",
+  "version": "1.0.0",
+  "permissions": [],
+  "methods": ["echo"],
+  "platforms": {
+    "android": { "className": "com.example.echo.EchoPlugin" },
+    "ios": { "className": "EchoPlugin" },
+    "desktop": {}
+  }
+}

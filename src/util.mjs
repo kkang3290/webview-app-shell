@@ -19,15 +19,65 @@ export function log(message) {
   process.stderr.write(`appshell: ${message}\n`)
 }
 
-export function run(command, args, { cwd, env = process.env, capture = false } = {}) {
+function normalizePathCase(value) {
+  return process.platform === 'darwin' || process.platform === 'win32' ? value.toLowerCase() : value
+}
+
+export function isInsidePath(parent, child) {
+  const p = normalizePathCase(path.resolve(parent))
+  const c = normalizePathCase(path.resolve(child))
+  return c === p || c.startsWith(p + path.sep)
+}
+
+function formatArgs(args, redact) {
+  if (!redact) return args.join(' ')
+  if (typeof redact === 'function') return redact(args)
+  const flags = new Set()
+  const secrets = []
+  if (Array.isArray(redact)) {
+    for (const item of redact) {
+      if (typeof item !== 'string' || !item) continue
+      if (item.startsWith('-')) flags.add(item)
+      else secrets.push(item)
+    }
+  }
+  const out = []
+  let maskNext = false
+  for (const raw of args) {
+    let text = String(raw)
+    if (maskNext) {
+      out.push('***')
+      maskNext = false
+      continue
+    }
+    if (flags.has(text)) {
+      out.push(text)
+      maskNext = true
+      continue
+    }
+    const eq = text.indexOf('=')
+    if (eq > 0 && flags.has(text.slice(0, eq))) {
+      out.push(`${text.slice(0, eq)}=***`)
+      continue
+    }
+    for (const secret of secrets) text = text.split(secret).join('***')
+    out.push(text)
+  }
+  return out.join(' ')
+}
+
+export function run(command, args, { cwd, env = process.env, capture = false, label, redact } = {}) {
   const result = spawnSync(command, args, {
     cwd,
     env,
     stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit',
     encoding: capture ? 'utf8' : undefined,
   })
-  if (result.error) fail(`无法启动 ${command}：${result.error.message}`)
-  if (result.status !== 0) fail(`${command} ${args.join(' ')} 失败（退出码 ${result.status}）`)
+  if (result.error) fail(`无法启动 ${label ?? command}：${result.error.message}`)
+  if (result.status !== 0) {
+    const what = label ?? `${command} ${formatArgs(args, redact)}`.trim()
+    fail(`${what} 失败（退出码 ${result.status}）`)
+  }
   return capture ? result.stdout : undefined
 }
 
@@ -50,9 +100,50 @@ export function writeSha256(file) {
   return digest
 }
 
+export function safeSubpath(root, ...parts) {
+  const base = path.resolve(root)
+  const realRoot = fs.existsSync(base) ? fs.realpathSync(base) : null
+  const segments = parts.flatMap(part => {
+    if (typeof part !== 'string' || !part || /[\x00-\x1f\x7f]/.test(part) || /^[A-Za-z]:/.test(part)) {
+      fail(`无效的子路径段：${String(part)}`)
+    }
+    return part.split(/[\\/]/).filter(Boolean)
+  })
+  if (!segments.length) fail('子路径不能为空')
+  let current = base
+  for (const seg of segments) {
+    if (seg === '.' || seg === '..') fail(`路径不允许相对穿越段：${seg}`)
+    current = path.join(current, seg)
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false })
+    if (!stat) continue
+    if (stat.isSymbolicLink()) fail(`路径不允许符号链接：${current}`)
+    if (realRoot && !isInsidePath(realRoot, fs.realpathSync(current))) {
+      fail(`路径不能越出项目根目录：${current}`)
+    }
+  }
+  return current
+}
+
 export function copyDir(source, destination) {
+  const realSource = fs.realpathSync(source)
   fs.mkdirSync(destination, { recursive: true })
-  fs.cpSync(source, destination, { recursive: true, force: true, verbatimSymlinks: true })
+  fs.cpSync(source, destination, {
+    recursive: true,
+    force: true,
+    verbatimSymlinks: false,
+    filter: src => {
+      const stat = fs.lstatSync(src)
+      if (!stat.isSymbolicLink()) return true
+      let resolved
+      try {
+        resolved = fs.realpathSync(src)
+      } catch {
+        fail(`不允许复制悬空符号链接：${src}`)
+      }
+      if (!isInsidePath(realSource, resolved)) fail(`不允许复制指向目录外的符号链接：${src}`)
+      return true
+    },
+  })
 }
 
 /** 外壳自带的 Capacitor 包目录（随 webview-app-shell 锁版本，不用业务仓库自己的）。 */
@@ -76,8 +167,9 @@ export function linkCapacitor(workDir) {
   }, null, 2) + '\n')
   const scope = path.join(workDir, 'node_modules', '@capacitor')
   fs.mkdirSync(scope, { recursive: true })
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir'
   for (const name of ['cli', 'core', 'android', 'ios']) {
-    fs.symlinkSync(capacitorPackage(name), path.join(scope, name), 'dir')
+    fs.symlinkSync(capacitorPackage(name), path.join(scope, name), linkType)
   }
 }
 
@@ -91,21 +183,35 @@ export function javaString(value) {
 }
 
 export function xmlText(value) {
-  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/'/g, "\\'")
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, "\\'")
+    .replace(/^([@?])/, '\\$1')
 }
 
 export function workDir(config, platform) {
-  return path.join(config.root, '.appshell', platform)
+  return safeSubpath(config.root, '.appshell', platform)
 }
 
 export function outDir(config) {
-  const dir = path.join(config.root, '.appshell', 'out')
+  const dir = safeSubpath(config.root, '.appshell', 'out')
   fs.mkdirSync(dir, { recursive: true })
   return dir
 }
 
+export function asciiAppName(config) {
+  const stripped = (config.app?.name ?? '').replace(/[^A-Za-z0-9]+/g, '')
+  if (stripped) return stripped
+  const id = config.android?.applicationId ?? config.ios?.bundleId ?? config.desktop?.appId ?? config.harmony?.bundleName ?? config.miniprogram?.appId
+  const fallback = typeof id === 'string' ? id.split('.').pop().replace(/[^A-Za-z0-9]+/g, '') : ''
+  return fallback || 'app'
+}
+
 export function artifactName(config, kind, version, envName, suffix) {
-  return `${config.app.name.replace(/[^A-Za-z0-9]+/g, '')}-${kind}-${version}-${envName}${suffix}`
+  return `${asciiAppName(config)}-${kind}-${version}-${envName}${suffix}`
 }
 
 /**
@@ -118,12 +224,23 @@ export function xcodeprojRuby() {
   if (probe('ruby', process.env)) return { command: 'ruby', env: process.env }
   const which = spawnSync('which', ['pod'], { encoding: 'utf8' })
   const pod = which.status === 0 ? which.stdout.trim() : null
-  const wrapper = pod ? fs.readFileSync(pod, 'utf8') : ''
+  let wrapper = ''
+  if (pod) {
+    try { wrapper = fs.readFileSync(pod, 'utf8') } catch {}
+  }
   const match = wrapper.match(/GEM_HOME="([^"]+)" exec "([^"]+)"/)
   if (match) {
-    const shebang = fs.readFileSync(match[2], 'utf8').split('\n')[0].replace(/^#!/, '').trim().split(/\s+/)
+    let firstLine = ''
+    try { firstLine = fs.readFileSync(match[2], 'utf8').split('\n')[0] ?? '' } catch {}
+    const shebang = firstLine.replace(/^#!/, '').trim().split(/\s+/).filter(Boolean)
     const env = { ...process.env, GEM_HOME: match[1] }
-    if (shebang.length === 1 && probe(shebang[0], env)) return { command: shebang[0], env }
+    let interpreter = null
+    if (shebang.length === 1) {
+      interpreter = shebang[0]
+    } else if (shebang.length >= 2 && path.basename(shebang[0]) === 'env') {
+      interpreter = shebang[1] === '-S' ? shebang[2] : shebang[1]
+    }
+    if (interpreter && probe(interpreter, env)) return { command: interpreter, env }
   }
   fail('找不到带 xcodeproj gem 的 Ruby：安装 CocoaPods（brew install cocoapods）或 gem install xcodeproj')
 }

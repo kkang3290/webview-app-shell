@@ -11,11 +11,11 @@ export function validateHarmony(config, fail, mode = 'file') {
     for (const k of expected) if (!(k in v)) fail(`${w}.${k}`, '缺失')
   }
   const text = (v, w, re) => {
-    if (typeof v !== 'string' || !v || v.trim() !== v || (re && !re.test(v))) fail(w, '格式不正确或为空')
+    if (typeof v !== 'string' || !v || v.trim() !== v || /[\x00-\x1f\x7f]/.test(v) || (re && !re.test(v))) fail(w, '格式不正确或为空')
   }
   const relative = (v, w) => {
     text(v, w)
-    if (/^[\\/]|^[A-Za-z]:|[\x00-\x1f]/.test(v) || v.split(/[\\/]/).some(p => p === '..' || p === '.') || v.includes('\\')) fail(w, '必须是安全的仓库内相对路径')
+    if (/^[\\/]|^[A-Za-z]:|[\x00-\x1f\x7f]/.test(v) || v.split(/[\\/]/).some(p => p === '..' || p === '.') || v.includes('\\')) fail(w, '必须是安全的仓库内相对路径')
     if (v === '.appshell' || v.startsWith('.appshell/')) fail(w, '不能指向生成目录 .appshell')
   }
   const subset = (values, w, global, supported) => {

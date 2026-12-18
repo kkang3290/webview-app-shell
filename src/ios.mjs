@@ -7,8 +7,31 @@ import { buildWeb, MANIFEST_FILE } from './web.mjs'
 import { pluginsFor, runtimeInfo, supportsGroup } from './plugins.mjs'
 import { operationContext } from './context.mjs'
 import {
-  TEMPLATES, fail, log, run, copyDir, linkCapacitor, cap, workDir, outDir, artifactName, writeSha256, xcodeprojRuby,
+  TEMPLATES, fail, log, run, copyDir, linkCapacitor, cap, workDir, outDir, safeSubpath, artifactName, writeSha256, xcodeprojRuby,
 } from './util.mjs'
+import { ascKeyFromEnv } from './env-credentials.mjs'
+
+export { ascKeyFromEnv } from './env-credentials.mjs'
+
+const XCODE_AUTH_FLAGS = ['-authenticationKeyPath', '-authenticationKeyID', '-authenticationKeyIssuerID']
+
+export function swiftString(value) {
+  let out = '"'
+  for (const ch of String(value)) {
+    const code = ch.codePointAt(0)
+    if (ch === '\\') out += '\\\\'
+    else if (ch === '"') out += '\\"'
+    else if (ch === '\n') out += '\\n'
+    else if (ch === '\r') out += '\\r'
+    else if (ch === '\t') out += '\\t'
+    else if (code < 0x20 || code === 0x7f || code === 0x2028 || code === 0x2029) {
+      out += `\\u{${code.toString(16).toUpperCase().padStart(4, '0')}}`
+    } else {
+      out += ch
+    }
+  }
+  return out + '"'
+}
 
 const TEMPLATE = path.join(TEMPLATES, 'ios')
 
@@ -38,11 +61,11 @@ export function appShellScreenConfigSwift(config) {
   const id = broadcastIdentity(config)
   return `// 由 appshell prebuild 生成，来源：appshell.config.json screenCapture。主 App 与广播扩展共用。不要手改。
 enum AppShellScreenConfig {
-    static let appGroup = ${JSON.stringify(id.appGroup)}
-    static let extensionBundleId = ${JSON.stringify(id.bundleId)}
-    static let allowedHosts: [String] = [${config.screenCapture.allowedHosts.map(h => JSON.stringify(h)).join(', ')}]
-    static let stoppedMessage = ${JSON.stringify(`屏幕共享已停止，请回到 ${config.app.name} 重新开始`)}
-    static let startInAppMessage = ${JSON.stringify(`请先在 ${config.app.name} 里发起屏幕共享`)}
+    static let appGroup = ${swiftString(id.appGroup)}
+    static let extensionBundleId = ${swiftString(id.bundleId)}
+    static let allowedHosts: [String] = [${config.screenCapture.allowedHosts.map(h => swiftString(h)).join(', ')}]
+    static let stoppedMessage = ${swiftString(`屏幕共享已停止，请回到 ${config.app.name} 重新开始`)}
+    static let startInAppMessage = ${swiftString(`请先在 ${config.app.name} 里发起屏幕共享`)}
 }
 `
 }
@@ -86,17 +109,17 @@ export function appShellConfigSwift(config, env) {
   return `// 由 appshell prebuild 生成，来源：appshell.config.json。不要手改。
 enum AppShellConfig {
     static let startupTimeoutMs = ${config.diagnostics?.startupTimeoutMs ?? 0}
-    static let startupProbe = ${JSON.stringify(startupProbe(config.diagnostics))}
-    static let runtimeInfo = ${JSON.stringify(JSON.stringify(runtimeInfo(config, 'ios', env)))}
-    static let appName = ${JSON.stringify(config.app.name)}
-    static let environment = ${JSON.stringify(env.name)}
+    static let startupProbe = ${swiftString(startupProbe(config.diagnostics))}
+    static let runtimeInfo = ${swiftString(JSON.stringify(runtimeInfo(config, 'ios', env)))}
+    static let appName = ${swiftString(config.app.name)}
+    static let environment = ${swiftString(env.name)}
     static let pullToRefresh = ${refresh.enabled}
-    static let refreshBlockSelector: String? = ${refresh.blockSelector === null ? 'nil' : JSON.stringify(refresh.blockSelector)}
-    static let apnsEnvironment = ${JSON.stringify(config.push?.ios.environment ?? '')}
+    static let refreshBlockSelector: String? = ${refresh.blockSelector === null ? 'nil' : swiftString(refresh.blockSelector)}
+    static let apnsEnvironment = ${swiftString(config.push?.ios.environment ?? '')}
     // 热更新（没开 hotUpdate 能力组时为空，相关代码也不进工程）
-    static let hotUpdateApply = ${JSON.stringify(hot ? hot.apply : '')}
-    static let hotUpdateLatestURL = ${JSON.stringify(hot ? hot.latestUrl[env.name] : '')}
-    static let hotUpdateBundleAppId = ${JSON.stringify(hot ? hot.bundleAppId : '')}
+    static let hotUpdateApply = ${swiftString(hot ? hot.apply : '')}
+    static let hotUpdateLatestURL = ${swiftString(hot ? hot.latestUrl[env.name] : '')}
+    static let hotUpdateBundleAppId = ${swiftString(hot ? hot.bundleAppId : '')}
 }
 `
 }
@@ -212,7 +235,7 @@ function checkResources(dir) {
   }
 }
 
-export function prebuildIos(config, env, { allowDirty }) {
+export function prebuildIos(config, env, { allowDirty, type = 'debug' }) {
   const resources = path.join(config.root, config.ios.resources)
   checkResources(resources)
   const extension = config.ios.extension
@@ -239,7 +262,7 @@ export function prebuildIos(config, env, { allowDirty }) {
     webDir: 'www',
     loggingBehavior: 'none',
     server: { hostname: 'localhost', iosScheme: 'capacitor' },
-    ios: { contentInset: 'never', preferredContentMode: 'mobile', webContentsDebuggingEnabled: env.name !== 'prod' },
+    ios: { contentInset: 'never', preferredContentMode: 'mobile', webContentsDebuggingEnabled: type === 'debug' },
     plugins: { CapacitorHttp: { enabled: config.ios.nativeHttp } },
   }, null, 2) + '\n')
 
@@ -324,23 +347,6 @@ export function prebuildIos(config, env, { allowDirty }) {
   return { work, ios: path.join(work, 'ios'), web }
 }
 
-/**
- * App Store Connect API 密钥（只从环境变量来，三个要么都给要么都不给）：
- *   APPSHELL_ASC_KEY_PATH   .p8 文件路径
- *   APPSHELL_ASC_KEY_ID     密钥 ID
- *   APPSHELL_ASC_ISSUER_ID  Issuer ID
- * 给了：xcodebuild 用它自动管理证书与描述文件（打包机不用登录 Xcode 账号），上传 TestFlight 也用它。
- * 没给：签名用本机 Xcode 已登录的账号；上传 TestFlight 会报错。
- */
-export function ascKeyFromEnv(env = process.env) {
-  const key = { path: env.APPSHELL_ASC_KEY_PATH, id: env.APPSHELL_ASC_KEY_ID, issuer: env.APPSHELL_ASC_ISSUER_ID }
-  const given = Object.values(key).filter(Boolean).length
-  if (given === 0) return null
-  if (given !== 3) fail('APPSHELL_ASC_KEY_PATH / APPSHELL_ASC_KEY_ID / APPSHELL_ASC_ISSUER_ID 要么都给，要么都不给')
-  if (!fs.existsSync(key.path)) fail(`APPSHELL_ASC_KEY_PATH 指向的文件不存在：${key.path}`)
-  return { ...key, path: path.resolve(key.path) }
-}
-
 function xcodeAuthArgs(key) {
   return key ? ['-authenticationKeyPath', key.path, '-authenticationKeyID', key.id, '-authenticationKeyIssuerID', key.issuer] : []
 }
@@ -349,20 +355,38 @@ function xcodeAuthArgs(key) {
 export function uploadTestFlight(ipa, key = ascKeyFromEnv()) {
   if (!key) fail('上传 TestFlight 需要 App Store Connect API 密钥：设置 APPSHELL_ASC_KEY_PATH / APPSHELL_ASC_KEY_ID / APPSHELL_ASC_ISSUER_ID')
   run('xcrun', ['altool', '--upload-package', ipa, '--type', 'ios',
-    '--api-key', key.id, '--api-issuer', key.issuer, '--p8-file-path', key.path], {})
+    '--api-key', key.id, '--api-issuer', key.issuer, '--p8-file-path', key.path], {
+    label: 'xcrun altool --upload-package',
+    redact: ['--api-key', '--api-issuer', '--p8-file-path'],
+  })
   log(`已上传到 App Store Connect：${path.basename(ipa)}（处理完成后出现在 TestFlight）`)
 }
 
-export function buildIos(config, env, { type, allowDirty, simulator }) {
+export function buildIos(config, env, { type, allowDirty, simulator, clean = false }) {
   if (!['debug', 'release'].includes(type)) fail('--type 只能是 debug 或 release')
   if (type === 'release' && allowDirty) fail('release 包不允许 --allow-dirty')
-  const { ios, web } = prebuildIos(config, env, { allowDirty })
+  if (simulator && type !== 'debug') fail('模拟器包只出 debug')
+  if (!simulator && !config.ios.teamId) fail('真机包需要 ios.teamId')
+  const { ios, web } = prebuildIos(config, env, { allowDirty, type })
   const workspace = path.join(ios, 'App', 'App.xcworkspace')
-  const derived = path.join(ios, 'build', 'derived')
+  let derived
+  let spmArgs = []
+  if (type === 'debug') {
+    derived = safeSubpath(config.root, '.appshell', 'cache', 'ios-derived')
+    const spmCache = safeSubpath(config.root, '.appshell', 'cache', 'ios-spm')
+    if (clean) {
+      fs.rmSync(derived, { recursive: true, force: true })
+      fs.rmSync(spmCache, { recursive: true, force: true })
+    }
+    fs.mkdirSync(derived, { recursive: true })
+    fs.mkdirSync(spmCache, { recursive: true })
+    spmArgs = ['-clonedSourcePackagesDirPath', spmCache]
+  } else {
+    derived = path.join(ios, 'build', 'derived')
+  }
   if (simulator) {
-    if (type !== 'debug') fail('模拟器包只出 debug')
     run('xcodebuild', ['build', '-workspace', workspace, '-scheme', 'App', '-configuration', 'Debug',
-      '-sdk', 'iphonesimulator', '-destination', 'generic/platform=iOS Simulator', '-derivedDataPath', derived,
+      '-sdk', 'iphonesimulator', '-destination', 'generic/platform=iOS Simulator', '-derivedDataPath', derived, ...spmArgs,
       // 模拟器包也要本机临时签名：不签名就没有 application-identifier，系统的后台传输服务、
       // 推送等守护进程会拒绝这个 App（后台 URLSession 报 remote session is unavailable）。
       'CODE_SIGN_IDENTITY=-', 'CODE_SIGN_STYLE=Manual', 'DEVELOPMENT_TEAM=', 'PROVISIONING_PROFILE_SPECIFIER='], { cwd: ios })
@@ -374,14 +398,19 @@ export function buildIos(config, env, { type, allowDirty, simulator }) {
     log(`模拟器包：${target}\n安装：xcrun simctl install booted ${app}`)
     return { file: target, app, sha256: sha, web }
   }
-  if (!config.ios.teamId) fail('真机包需要 ios.teamId')
-  const auth = xcodeAuthArgs(operationContext().ascKey())
   const archive = path.join(ios, 'build', 'App.xcarchive')
-  run('xcodebuild', ['archive', '-workspace', workspace, '-scheme', 'App',
-    '-configuration', type === 'release' ? 'Release' : 'Debug', '-destination', 'generic/platform=iOS',
-    '-archivePath', archive, '-derivedDataPath', derived, '-allowProvisioningUpdates', ...auth], { cwd: ios })
   const exportOptions = path.join(ios, 'build', 'ExportOptions.plist')
-  fs.writeFileSync(exportOptions, `<?xml version="1.0" encoding="UTF-8"?>
+  const exported = path.join(ios, 'build', 'export')
+  operationContext().withAscKey(key => {
+    const auth = xcodeAuthArgs(key)
+    run('xcodebuild', ['archive', '-workspace', workspace, '-scheme', 'App',
+      '-configuration', type === 'release' ? 'Release' : 'Debug', '-destination', 'generic/platform=iOS',
+      '-archivePath', archive, '-derivedDataPath', derived, ...spmArgs, '-allowProvisioningUpdates', ...auth], {
+      cwd: ios,
+      label: 'xcodebuild archive',
+      redact: XCODE_AUTH_FLAGS,
+    })
+    fs.writeFileSync(exportOptions, `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>method</key><string>${type === 'release' ? 'app-store-connect' : 'debugging'}</string>
@@ -389,9 +418,13 @@ export function buildIos(config, env, { type, allowDirty, simulator }) {
   <key>signingStyle</key><string>automatic</string>
 </dict></plist>
 `)
-  const exported = path.join(ios, 'build', 'export')
-  run('xcodebuild', ['-exportArchive', '-archivePath', archive, '-exportOptionsPlist', exportOptions,
-    '-exportPath', exported, '-allowProvisioningUpdates', ...auth], { cwd: ios })
+    run('xcodebuild', ['-exportArchive', '-archivePath', archive, '-exportOptionsPlist', exportOptions,
+      '-exportPath', exported, '-allowProvisioningUpdates', ...auth], {
+      cwd: ios,
+      label: 'xcodebuild -exportArchive',
+      redact: XCODE_AUTH_FLAGS,
+    })
+  })
   const ipa = fs.readdirSync(exported).find(name => name.endsWith('.ipa'))
   if (!ipa) fail(`导出完成但 ${exported} 里没有 ipa`)
   const target = path.join(outDir(config), artifactName(config, 'ios', config.ios.version, env.name, `-${type}.ipa`))

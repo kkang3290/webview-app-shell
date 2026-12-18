@@ -1,10 +1,18 @@
 // Shared build-time registry. Only serializable public metadata crosses into the WebView.
 import fs from 'node:fs'
 import path from 'node:path'
-import { PACKAGE_ROOT, fail } from './util.mjs'
+import { PACKAGE_ROOT, fail, isInsidePath } from './util.mjs'
 
 export const BRIDGE_VERSION = 1
-const version = JSON.parse(fs.readFileSync(path.join(PACKAGE_ROOT, 'package.json'))).version
+
+let cachedVersion = null
+function shellVersion() {
+  if (cachedVersion === null) {
+    cachedVersion = JSON.parse(fs.readFileSync(path.join(PACKAGE_ROOT, 'package.json'), 'utf8')).version
+  }
+  return cachedVersion
+}
+
 const targets = {
   android: ['recording', 'hotUpdate', 'wechat', 'push', 'backgroundUpload', 'screenCapture', 'backgroundJobs'],
   ios: ['recording', 'hotUpdate', 'push', 'backgroundUpload', 'screenCapture', 'backgroundJobs'],
@@ -13,7 +21,7 @@ const targets = {
   miniprogram: [],
 }
 export const CAPABILITIES = [...new Set(Object.values(targets).flat())]
-export const supportsGroup = (platform, name) => targets[platform].includes(name)
+export const supportsGroup = (platform, name) => Boolean(targets[platform]?.includes(name))
 export const enabledGroups = (config, platform) => platform === 'harmony' ? config.harmony?.capabilities ?? []
   : config.capabilities.filter(name => supportsGroup(platform, name))
 
@@ -30,11 +38,20 @@ function newer(a, b) {
 }
 
 const bundled = path.join(PACKAGE_ROOT, 'templates', 'plugins')
-const builtinIds = fs.readdirSync(bundled, { withFileTypes: true }).filter(entry => entry.isDirectory())
-  .map(entry => entry.name).sort()
+const scaffold = path.join(PACKAGE_ROOT, 'templates', 'plugin-scaffold')
+let cachedBuiltinIds = null
+function getBuiltinIds() {
+  if (cachedBuiltinIds === null) {
+    cachedBuiltinIds = fs.readdirSync(bundled, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => entry.name)
+      .sort()
+  }
+  return cachedBuiltinIds
+}
 
 export function builtinCatalog() {
-  return builtinIds.map(id => {
+  return getBuiltinIds().map(id => {
     const spec = JSON.parse(fs.readFileSync(path.join(bundled, id, 'plugin.json'), 'utf8'))
     return { id: 'builtin:' + id, name: spec.name, version: spec.version, platforms: Object.keys(spec.platforms),
       permissions: spec.permissions, iosUsageDescriptions: spec.platforms.ios?.usageDescriptions ?? [], methods: spec.methods }
@@ -46,7 +63,6 @@ function checkName(name, invalid) {
   if (reserved.has(name.toLowerCase())) invalid('保留插件名 ' + name)
 }
 
-// 直接复用随示例一起编译的三端实现，生成后与示例无依赖。
 export function createPlugin(root, name, existing) {
   checkName(name, fail)
   const lower = name.toLowerCase()
@@ -56,7 +72,6 @@ export function createPlugin(root, name, existing) {
   if (!fs.lstatSync(parent).isDirectory()) fail('plugins 应为项目内目录')
   const dest = path.join(parent, name)
   if (fs.lstatSync(dest, { throwIfNoEntry: false })) fail('插件目录已存在 ' + name)
-  const source = path.join(PACKAGE_ROOT, 'examples/runtime/plugins/echo')
   const namespace = 'org.appshell.generated.p' + lower
   const render = text => text.replaceAll('com.example.echo', namespace)
     .replaceAll('com/example/echo', namespace.replaceAll('.', '/')).replaceAll('Echo', name)
@@ -66,7 +81,7 @@ export function createPlugin(root, name, existing) {
       'ios/EchoPlugin.swift', 'desktop/main.js']) {
       const target = path.join(dest, render(file))
       fs.mkdirSync(path.dirname(target), { recursive: true })
-      fs.writeFileSync(target, render(fs.readFileSync(path.join(source, file), 'utf8')), { flag: 'wx' })
+      fs.writeFileSync(target, render(fs.readFileSync(path.join(scaffold, file), 'utf8')), { flag: 'wx' })
     }
     readPlugin(root, 'plugins/' + name, { permissions: [] })
   } catch (error) {
@@ -79,11 +94,29 @@ export function createPlugin(root, name, existing) {
 function readPlugin(root, dir, config) {
   const invalid = reason => fail(`plugins: ${dir}/plugin.json ${reason}`)
   const builtin = dir.startsWith('builtin:')
-  if (builtin && !builtinIds.includes(dir.slice('builtin:'.length))) invalid('未知内置插件')
+  if (builtin && !getBuiltinIds().includes(dir.slice('builtin:'.length))) invalid('未知内置插件')
   if (!dir || path.isAbsolute(dir) || dir.split(/[\\/]/).some(part => !part || part === '..')) {
     invalid('需要项目相对目录')
   }
   const base = builtin ? path.join(bundled, dir.slice('builtin:'.length)) : path.join(root, dir)
+  if (!builtin) {
+    let realRoot
+    let realBase
+    try {
+      realRoot = fs.realpathSync(root)
+      realBase = fs.realpathSync(base)
+    } catch {
+      invalid('缺少或无法读取 JSON')
+    }
+    if (!isInsidePath(realRoot, realBase)) invalid('插件目录不能指向项目目录之外')
+    let realManifest
+    try {
+      realManifest = fs.realpathSync(path.join(base, 'plugin.json'))
+    } catch {
+      invalid('缺少或无法读取 JSON')
+    }
+    if (!isInsidePath(realBase, realManifest)) invalid('plugin.json 不能指向插件目录之外')
+  }
   let spec
   try { spec = JSON.parse(fs.readFileSync(path.join(base, 'plugin.json'), 'utf8')) }
   catch { invalid('缺少或无法读取 JSON') }
@@ -95,7 +128,7 @@ function readPlugin(root, dir, config) {
   checkName(spec.name, invalid)
   if (typeof spec.version !== 'string' || !semver.test(spec.version)) invalid('version 不是三段版本号')
   if ('minShellVersion' in spec && (typeof spec.minShellVersion !== 'string' ||
-      !semver.test(spec.minShellVersion) || newer(spec.minShellVersion, version))) invalid('minShellVersion 与当前外壳不兼容')
+      !semver.test(spec.minShellVersion) || newer(spec.minShellVersion, shellVersion()))) invalid('minShellVersion 与当前外壳不兼容')
   if (!list(spec.permissions)) invalid('permissions 应为字符串数组')
   for (const permission of spec.permissions) if (!config.permissions.includes(permission)) invalid('请显式声明权限 ' + permission)
   if (!list(spec.methods) || !spec.methods.length || spec.methods.some(method => !/^[a-z][a-zA-Z0-9]*$/.test(method) ||
@@ -110,7 +143,7 @@ function readPlugin(root, dir, config) {
       fields(options, ['className', 'dependencies'], platform)
       if (typeof options.className !== 'string' || !/^[a-z]\w*(\.[a-z]\w*)+\.[A-Z]\w*$/.test(options.className)) invalid('android.className 不合法')
       if ('dependencies' in options && (!list(options.dependencies) ||
-          options.dependencies.some(d => !/^[\w.-]+:[\w.-]+:\d[\w.-]*$/.test(d)))) invalid('android.dependencies 必须固定 Maven 版本')
+          options.dependencies.some(d => !/^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[0-9][A-Za-z0-9_.+-]*$/.test(d)))) invalid('android.dependencies 必须固定 Maven 版本')
       if (!fs.statSync(path.join(folder, 'src/main'), { throwIfNoEntry: false })?.isDirectory()) invalid('缺少 android/src/main')
     } else if (platform === 'ios') {
       fields(options, ['className', 'usageDescriptions', 'backgroundSession'], platform)
@@ -166,6 +199,7 @@ export function runtimeInfo(config, platform, env) {
     ios: [config.ios?.bundleId, config.ios?.version, config.ios?.buildNumber],
     desktop: [config.desktop?.appId, config.desktop?.version, 0],
   }
+  if (!Object.hasOwn(meta, platform)) fail(`不支持的运行时平台：${platform}`)
   const [appId, version, build] = meta[platform]
   const { rootPages, nativeBackEvent } = config.navigation
   const appUpdate = env.appUpdate?.[platform]

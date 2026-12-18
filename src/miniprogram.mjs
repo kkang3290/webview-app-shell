@@ -4,14 +4,16 @@ import path from 'node:path'
 
 import { sourceState, digestDirectory, MANIFEST_FILE } from './web.mjs'
 import { operationContext } from './context.mjs'
-import { TEMPLATES, fail, log, run, copyDir, workDir, outDir, artifactName, writeSha256 } from './util.mjs'
+import { TEMPLATES, fail, log, run, copyDir, workDir, outDir, artifactName, writeSha256, isInsidePath } from './util.mjs'
+import { miniProgramKeyFromEnv } from './env-credentials.mjs'
 import { validateMiniProgramPath, validateMiniProgramOrigin } from '../templates/miniprogram/miniprogram/lib/web-path-core.js'
 
 export { validateMiniProgramPath, validateMiniProgramOrigin } from '../templates/miniprogram/miniprogram/lib/web-path-core.js'
+export { miniProgramKeyFromEnv } from './env-credentials.mjs'
 
 const EXTENSION_MANIFEST = 'appshell-extension.json'
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
-const inside = (parent, child) => child === parent || child.startsWith(parent + path.sep)
+const inside = (parent, child) => isInsidePath(parent, child)
 const version = value => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value)
 const reserved = relative => /^(?:env|pages\/web)(?:\/|$)/i.test(relative) || /^(?:app\.(?:ts|js|json)|lib\/web-path(?:-core)?\.(?:ts|js)|project(?:\.private)?\.config\.json|appshell-build\.json)$/i.test(relative)
 const sensitive = name => name.startsWith('.') || /\.(?:key|pem|p8|p12|pfx|jks|keystore)$/i.test(name) || name === 'node_modules'
@@ -234,16 +236,6 @@ export function buildMiniprogram(config, env, { allowDirty = false } = {}) {
   return { ...built, file, sha256, version: config.miniprogram.version }
 }
 
-export function miniProgramKeyFromEnv(env = process.env) {
-  const value = env.APPSHELL_WX_MP_KEY_PATH
-  if (typeof value !== 'string' || !value.trim()) fail('微信上传需要 APPSHELL_WX_MP_KEY_PATH')
-  const keyPath = path.resolve(value)
-  let stat
-  try { stat = fs.lstatSync(keyPath) } catch { fail('APPSHELL_WX_MP_KEY_PATH 必须指向已存在的普通文件') }
-  if (!stat.isFile() || stat.isSymbolicLink()) fail('APPSHELL_WX_MP_KEY_PATH 必须指向已存在的普通文件，不能是符号链接')
-  return keyPath
-}
-
 function uploadOptions(notes, robot) {
   if (!Number.isInteger(robot) || robot < 1 || robot > 30) fail('微信上传必须显式指定 robot（1..30）')
   if (typeof notes !== 'string' || !notes.trim() || Buffer.byteLength(notes, 'utf8') > 1024) fail('微信上传必须显式指定 notes，且非空、不超过 1024 UTF-8 字节')
@@ -269,8 +261,17 @@ export async function uploadMiniprogram(config, env, { work, keyPath, notes, rob
   const manifest = readObject(path.join(work, MANIFEST_FILE), 'Mini Program build manifest')
   const source = sourceState(config.root)
   if (manifest.schemaVersion !== 1 || manifest.platform !== 'miniprogram' || manifest.appId !== config.miniprogram.appId || manifest.environment !== env.name || manifest.version !== config.miniprogram.version || manifest.libVersion !== config.miniprogram.libVersion || manifest.sourceDirty !== false || source.dirty || manifest.sourceCommit !== source.commit || manifest.bundleSha256 !== digestDirectory(work)) fail('Mini Program 工程来源或摘要无效，请重新构建')
+  let loaded
+  if (ci) {
+    loaded = ci
+  } else {
+    try {
+      loaded = await import('miniprogram-ci')
+    } catch {
+      fail('无法加载可选依赖 miniprogram-ci：微信小程序真实上传需单独安装 miniprogram-ci（例如 npm install --save-dev miniprogram-ci@2.1.31）')
+    }
+  }
   try {
-    const loaded = ci ?? await import('miniprogram-ci')
     const client = loaded.default ?? loaded
     const project = new client.Project({ appid: config.miniprogram.appId, type: 'miniProgram', projectPath: work, privateKeyPath: key, ignores: [] })
     return await client.upload({ project, version: config.miniprogram.version, ...options, setting: { es6: true, minify: true } })
@@ -283,11 +284,11 @@ export async function uploadMiniprogram(config, env, { work, keyPath, notes, rob
 export async function publishMiniprogram(config, env, { dryRun = false, notes, robot, ci, prepareOnly = false } = {}) {
   validate(config, env)
   const options = uploadOptions(notes, robot)
-  let keyPath
+  const ctx = operationContext()
   if (!dryRun) {
-    // 文件模式：APPSHELL_WX_MP_KEY_PATH；Apollo 模式：wechat 凭据落到私有临时目录
-    keyPath = operationContext().wechatKeyPath()
-    assertKeyOutsideProject(config, keyPath)
+    // 只在内存中校验凭据存在；Apollo 密钥不在 extension.command 跑完之前落盘。
+    const localKey = ctx.checkWechatKey()
+    if (localKey) assertKeyOutsideProject(config, localKey)
   }
   const artifact = buildMiniprogram(config, env)
   const plan = { appId: config.miniprogram.appId, environment: env.name, version: config.miniprogram.version, ...options }
@@ -295,7 +296,8 @@ export async function publishMiniprogram(config, env, { dryRun = false, notes, r
     log('dry-run，已生成 Mini Program 工程与归档，未加载上传 SDK、未读取密钥、未上传')
     return { artifact, plan }
   }
-  const dispatch = () => uploadMiniprogram(config, env, { work: artifact.work, keyPath, notes: options.desc, robot, ci })
+  const dispatch = () => ctx.withWechatKeyPath(keyPath =>
+    uploadMiniprogram(config, env, { work: artifact.work, keyPath, notes: options.desc, robot, ci }))
   if (prepareOnly) return { artifact, plan, dispatch }
   return { artifact, plan, result: await dispatch() }
 }

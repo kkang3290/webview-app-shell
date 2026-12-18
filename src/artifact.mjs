@@ -5,6 +5,11 @@ import path from 'node:path'
 
 import { fail, log, sha256File } from './util.mjs'
 
+export { resolveToken } from './env-credentials.mjs'
+
+const API_TIMEOUT_MS = 60_000
+const UPLOAD_TIMEOUT_MS = 600_000
+
 export class ArtifactHttpError extends Error {
   constructor(message, status) {
     super(message)
@@ -32,12 +37,13 @@ export function contentType(format) {
   return type
 }
 
-/** 发布令牌必须通过 --token-env 显式指定；不读取其他工具的登录状态。 */
-export function resolveToken({ tokenEnv } = {}) {
-  if (!tokenEnv) fail('发布需要 --token-env <变量名> 指定令牌来源')
-  const value = process.env[tokenEnv]?.trim()
-  if (!value) fail(`--token-env ${tokenEnv}：环境变量为空`)
-  return value
+function assertHttpsUrl(raw, label) {
+  let parsed
+  try { parsed = new URL(raw) } catch { fail(`${label} 必须是合法 HTTPS 地址`) }
+  if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
+    fail(`${label} 必须是合法 HTTPS 地址，不能包含凭据`)
+  }
+  return parsed.toString()
 }
 
 export function createClient(baseUrl, token, fetchImpl = fetch) {
@@ -50,8 +56,10 @@ export function createClient(baseUrl, token, fetchImpl = fetch) {
   async function request(requestPath, { method = 'GET', body } = {}) {
     const response = await fetchImpl(`${base}${requestPath}`, {
       method,
+      redirect: 'manual',
       headers: { Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
     })
     const payload = await response.json().catch(() => ({}))
     if (!response.ok) {
@@ -75,8 +83,7 @@ async function ensureRelease(client, project, version, notes) {
   }
 }
 
-async function ensureUpload(client, project, release, file) {
-  const sha256 = sha256File(file.file)
+async function ensureUpload(client, project, release, file, sizeBytes, sha256) {
   const existing = release.artifacts?.find(a =>
     a.platform === file.platform && a.architecture === file.architecture && a.format === file.format)
   if (existing?.status === 'ready') {
@@ -87,6 +94,7 @@ async function ensureUpload(client, project, release, file) {
   if (release.status !== 'draft') fail(`${release.version} 已发布，不能再补文件；换一个版本号`)
   if (existing?.uploadId) await client.request(`/api/v1/uploads/${enc(existing.uploadId)}`, { method: 'DELETE' })
 
+  const mime = contentType(file.format)
   const ticket = (await client.request(`/api/v1/projects/${enc(project)}/releases/${enc(release.version)}/artifacts`, {
     method: 'POST',
     body: {
@@ -94,46 +102,59 @@ async function ensureUpload(client, project, release, file) {
       architecture: file.architecture,
       format: file.format,
       fileName: path.basename(file.file),
-      contentType: contentType(file.format),
-      sizeBytes: fs.statSync(file.file).size,
+      contentType: mime,
+      sizeBytes,
       sha256,
     },
   })).item
-  log(`  上传 ${path.basename(file.file)}（${(fs.statSync(file.file).size / 1048576).toFixed(1)} MB）`)
-  const upload = await client.fetch(ticket.url, { method: ticket.method, headers: ticket.headers, body: fs.readFileSync(file.file) })
+  const uploadUrl = assertHttpsUrl(ticket?.url, '上传票据 URL')
+  const method = typeof ticket?.method === 'string' ? ticket.method.toUpperCase() : ''
+  if (method !== 'PUT' && method !== 'POST') fail(`上传票据 method 不受支持：${ticket?.method ?? '空'}`)
+  log(`  上传 ${path.basename(file.file)}（${(sizeBytes / 1048576).toFixed(1)} MB）`)
+  const upload = await client.fetch(uploadUrl, {
+    method,
+    headers: ticket.headers,
+    body: await fs.openAsBlob(file.file, { type: mime }),
+    signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+  })
   if (!upload.ok) throw new ArtifactHttpError(`上传 ${path.basename(file.file)} 失败：HTTP ${upload.status}`, upload.status)
   await client.request(`/api/v1/uploads/${enc(ticket.uploadId)}/complete`, { method: 'POST', body: {} })
   return (await client.request(`/api/v1/projects/${enc(project)}/releases/${enc(release.version)}`)).item
 }
 
-async function verifyLatest(client, project, environment, version, file) {
+async function verifyLatest(client, project, environment, version, file, expectedSha256) {
   const query = new URLSearchParams({ environment, channel: 'stable', platform: file.platform, architecture: file.architecture, format: file.format })
   const payload = await client.request(`/v1/projects/${enc(project)}/latest?${query}`)
   const resolved = payload.item?.artifacts?.[0]
-  const expected = sha256File(file.file)
-  if (payload.item?.version !== version || payload.item.artifacts.length !== 1 || resolved?.sha256 !== expected || !resolved.downloadUrl) {
+  if (payload.item?.version !== version || payload.item.artifacts.length !== 1 || resolved?.sha256 !== expectedSha256 || !resolved.downloadUrl) {
     fail(`发布后回读不一致：${environment}/stable/${file.platform}/${file.architecture}/${file.format} 解析到 ${payload.item?.version ?? '无'}`)
   }
-  const checksum = await client.fetch(`${resolved.downloadUrl}.sha256`)
-  if (!checksum.ok || (await checksum.text()) !== `${expected}  ${path.basename(file.file)}\n`) {
+  const downloadUrl = assertHttpsUrl(resolved.downloadUrl, 'downloadUrl')
+  const checksum = await client.fetch(`${downloadUrl}.sha256`, { signal: AbortSignal.timeout(API_TIMEOUT_MS) })
+  if (!checksum.ok || (await checksum.text()) !== `${expectedSha256}  ${path.basename(file.file)}\n`) {
     fail(`发布后校验文件不一致：${path.basename(file.file)}`)
   }
-  return resolved.downloadUrl
+  return downloadUrl
 }
 
 /**
  * 发布一个不可变版本（可含多份文件），并把 environment 的 stable 渠道指向它。
- * files: [{ file, platform, architecture, format }]
+ * files: [{ file, platform, architecture, format, sha256? }]
  */
 export async function publishRelease(client, { project, version, environment, notes, files, candidate = false }) {
   if (!files.length) fail('没有要发布的文件')
-  for (const f of files) {
-    if (!fs.existsSync(f.file) || !fs.statSync(f.file).isFile()) fail(`找不到文件 ${f.file}`)
+  const prepared = files.map(f => {
+    const stat = fs.statSync(f.file, { throwIfNoEntry: false })
+    if (!stat?.isFile()) fail(`找不到文件 ${f.file}`)
     contentType(f.format)
-  }
+    const sha256 = typeof f.sha256 === 'string' && /^[0-9a-f]{64}$/.test(f.sha256) ? f.sha256 : sha256File(f.file)
+    return { entry: f, sizeBytes: stat.size, sha256 }
+  })
   let release = await ensureRelease(client, project, version, notes)
   if (release.status === 'yanked') fail(`${project}/${version} 已撤回，换一个版本号`)
-  for (const f of files) release = await ensureUpload(client, project, release, f)
+  for (const { entry, sizeBytes, sha256 } of prepared) {
+    release = await ensureUpload(client, project, release, entry, sizeBytes, sha256)
+  }
   if (release.status === 'draft') {
     release = (await client.request(`/api/v1/projects/${enc(project)}/releases/${enc(version)}/publish`, { method: 'POST', body: {} })).item
   }
@@ -143,11 +164,11 @@ export async function publishRelease(client, { project, version, environment, no
     return []
   }
   const urls = []
-  for (const f of files) {
+  for (const { entry, sha256 } of prepared) {
     await client.request(`/api/v1/projects/${enc(project)}/channels/stable`, {
-      method: 'PUT', body: { environment, version, platform: f.platform, architecture: f.architecture },
+      method: 'PUT', body: { environment, version, platform: entry.platform, architecture: entry.architecture },
     })
-    urls.push({ ...f, downloadUrl: await verifyLatest(client, project, environment, version, f) })
+    urls.push({ ...entry, downloadUrl: await verifyLatest(client, project, environment, version, entry, sha256) })
   }
   log(`已发布 ${project}/${version} → ${environment}/stable`)
   for (const u of urls) log(`  ${u.platform}/${u.architecture}/${u.format}：${u.downloadUrl}`)

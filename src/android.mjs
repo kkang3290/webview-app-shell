@@ -388,7 +388,7 @@ function prepareLibrary(android, name, source) {
   fs.appendFileSync(path.join(android, 'settings.gradle'), `\ninclude ':${name}'\n`)
 }
 
-export function prebuildAndroid(config, env, { allowDirty, type }) {
+export function prebuildAndroid(config, env, { allowDirty, type, deferSigning = false }) {
   checkResources(path.join(config.root, config.android.resources), config.capabilities)
   const web = buildWeb(config, {
     platform: 'android', env, appId: config.android.applicationId, build: config.android.versionCode, allowDirty,
@@ -434,14 +434,15 @@ export function prebuildAndroid(config, env, { allowDirty, type }) {
   fs.writeFileSync(path.join(res, 'values', 'appshell_strings.xml'), xml.strings)
   fs.writeFileSync(path.join(res, 'values', 'appshell_colors.xml'), xml.colors)
   copyDir(path.join(config.root, config.android.resources), res)
+  const signingFile = deferSigning ? null : operationContext().androidSigningProperties(config, type)
   fs.writeFileSync(path.join(android, 'appshell.json'),
-    JSON.stringify(shellJson(config, env, operationContext().androidSigningProperties(config, type)), null, 2) + '\n')
+    JSON.stringify(shellJson(config, env, signingFile), null, 2) + '\n')
   const push = pushGradle(config)
   if (push?.huaweiServicesFile) {
     if (!fs.existsSync(push.huaweiServicesFile)) fail(`华为通道配置文件不存在：${push.huaweiServicesFile}`)
     fs.copyFileSync(push.huaweiServicesFile, path.join(android, 'app', 'agconnect-services.json'))
   }
-  fs.chmodSync(path.join(android, 'gradlew'), 0o755)
+  if (process.platform !== 'win32') fs.chmodSync(path.join(android, 'gradlew'), 0o755)
 
   cap(work, ['sync', 'android'])
   const embedded = path.join(app, 'main', 'assets', 'public', MANIFEST_FILE)
@@ -450,12 +451,39 @@ export function prebuildAndroid(config, env, { allowDirty, type }) {
   return { work, android, web }
 }
 
-export function buildAndroid(config, env, { type, allowDirty }) {
+function runGradle(android, args) {
+  if (process.platform === 'win32') {
+    run(process.env.ComSpec || 'cmd.exe', ['/c', path.join(android, 'gradlew.bat'), ...args], { cwd: android })
+  } else {
+    run(path.join(android, 'gradlew'), args, { cwd: android })
+  }
+}
+
+export function buildAndroid(config, env, { type, allowDirty, clean = false }) {
   if (!['debug', 'release'].includes(type)) fail('--type 只能是 debug 或 release')
   if (type === 'release' && allowDirty) fail('release 包不允许 --allow-dirty')
-  const { android, web } = prebuildAndroid(config, env, { allowDirty, type })
+  const ctx = operationContext()
+  ctx.checkAndroidSigning(config, type)
+  const { android, web } = prebuildAndroid(config, env, { allowDirty, type, deferSigning: true })
   const task = type === 'release' ? 'assembleRelease' : 'assembleDebug'
-  run(path.join(android, 'gradlew'), ['--no-daemon', task], { cwd: android })
+  const gradleArgs = type === 'release'
+    ? ['--no-daemon', task]
+    : [
+        ...(clean ? ['--no-build-cache'] : ['--build-cache']),
+        ...(process.env.APPSHELL_GRADLE_DAEMON === '1' ? [] : ['--no-daemon']),
+        task,
+      ]
+  const shellFile = path.join(android, 'appshell.json')
+  ctx.withAndroidSigningProperties(config, type, signingFile => {
+    fs.writeFileSync(shellFile, JSON.stringify(shellJson(config, env, signingFile), null, 2) + '\n')
+    try {
+      runGradle(android, gradleArgs)
+    } finally {
+      if (ctx.source === 'apollo' && signingFile) {
+        fs.writeFileSync(shellFile, JSON.stringify(shellJson(config, env, null), null, 2) + '\n')
+      }
+    }
+  })
   const built = path.join(android, 'app', 'build', 'outputs', 'apk', type, `app-${type}.apk`)
   if (!fs.existsSync(built)) fail(`Gradle 完成但没有找到 ${built}`)
   const target = path.join(outDir(config),

@@ -22,7 +22,7 @@ import { builtinCatalog, createPlugin, runtimePlan, runtimeInfo } from './plugin
 import { buildWebBundle, publish } from './publish.mjs'
 import { runPipeline } from './pipeline.mjs'
 
-const USAGE = `appshell — 把 Web 应用打成 Android / iOS 安装包与热更新包
+const USAGE = `appshell — 把 Web 应用打成 Android / iOS / Desktop / HarmonyOS / MiniProgram 安装包与热更新包
 
 用法：
   appshell pipeline --env <环境> --target android:webbundle [--target ios:webbundle] [--execute] [--candidate]
@@ -31,18 +31,19 @@ const USAGE = `appshell — 把 Web 应用打成 Android / iOS 安装包与热�
   appshell plugin list                                 列出随包提供的插件
   appshell plugin create <Name>                        生成三端本地插件
   appshell plugin add <builtin:名称|项目内插件目录>      校验并登记插件
-  appshell capabilities <平台> --env <环境>              列出本次构建的能力组与插件
+  appshell capabilities <android|ios|desktop|harmony|miniprogram> --env <环境>
+                                                       列出本次构建的能力组与插件
   appshell config   --env <环境>                       校验并打印解析后的配置
-  appshell doctor   [android|ios|desktop|miniprogram|harmony|nsh]   检查本机工具链（harmony 读当前目录的配置）
-  appshell prebuild harmony --env <环境> [--allow-dirty]
-  appshell build    harmony --env <环境> --type debug|release [--allow-dirty]
-  appshell prebuild <android|ios|desktop|miniprogram> --env <环境> [--allow-dirty]
+  appshell doctor   [android|ios|desktop|miniprogram|harmony|nsh]
+                                                       检查本机工具链（harmony 读当前目录的配置）
+  appshell prebuild <android|ios|desktop|harmony|miniprogram> --env <环境> [--allow-dirty]
                                                        生成原生工程到 .appshell/<平台>
-  appshell build    <android|ios|desktop> --env <环境> --type debug|release [--simulator] [--os darwin|win32] [--allow-dirty]
+  appshell build    <android|ios|desktop|harmony> --env <环境> --type debug|release [--simulator] [--os darwin|win32] [--clean] [--allow-dirty]
   appshell build    miniprogram --env <环境> [--allow-dirty]
                                                        生成并编译，产物在 .appshell/out
-  appshell webbundle <android|ios|desktop> --env <环境>     只打热更新包
-  appshell publish  <android|ios|desktop|miniprogram> --env <环境> --kind app|webbundle [--os darwin|win32] [--notes 文本] [--dry-run] [--token-env 变量名] [--candidate]
+  appshell webbundle <android|ios|desktop> --env <环境>
+                                                       只打热更新包
+  appshell publish  <android|ios|desktop|harmony|miniprogram> --env <环境> --kind app|webbundle [--os darwin|win32] [--robot <1..30>] [--notes 文本] [--dry-run] [--token-env 变量名] [--candidate]
 
 miniprogram（仅 webview 引擎）：prebuild / build 不传 --type；build 输出工程 zip，不是 wxapkg。
   appshell publish miniprogram --env <环境> --kind app --robot <1..30> --notes <说明> [--dry-run]
@@ -78,6 +79,37 @@ Apollo 模式命令：
                                                        把本机签名材料打成 Apollo 可导入的 properties 文本（不打印内容）
   其他命令加 --lock <文件>：用锁文件里的构建配置，不再读 Apollo 构建配置（凭据仍按版本现读）`
 
+const COMMAND_FLAGS = {
+  plugin: ['env'],
+  doctor: ['env', 'lock'],
+  'publish-file': ['service', 'project', 'version', 'environment', 'file', 'platform', 'architecture', 'format', 'notes', 'token-env', 'dry-run', 'candidate'],
+  credentials: ['type', 'input', 'out'],
+  apollo: ['env'],
+  lock: ['env', 'out'],
+  config: ['env', 'lock'],
+  capabilities: ['env', 'lock'],
+  'app-update': ['env', 'lock', 'minimum-version', 'notes'],
+  'remote-config': ['env', 'lock', 'revision', 'values'],
+  prebuild: ['env', 'lock', 'allow-dirty'],
+  build: ['env', 'lock', 'type', 'simulator', 'os', 'allow-dirty', 'clean'],
+  webbundle: ['env', 'lock'],
+  publish: ['env', 'lock', 'kind', 'notes', 'os', 'dry-run', 'token-env', 'candidate', 'robot', 'allow-dirty'],
+  pipeline: ['target', 'env', 'lock', 'notes', 'token-env', 'candidate', 'os', 'robot', 'execute', 'dry-run'],
+}
+
+function validateCommandFlags(command, values) {
+  const allowed = COMMAND_FLAGS[command]
+  if (!allowed) return
+  for (const key of Object.keys(values)) {
+    if (!allowed.includes(key)) {
+      if (command !== 'pipeline' && (key === 'target' || key === 'execute')) {
+        throw new AppShellError('--target 和 --execute 仅用于 pipeline')
+      }
+      throw new AppShellError(`${command} 不支持 --${key}`)
+    }
+  }
+}
+
 function platformArg(positionals, command, config) {
   const platform = positionals[0]
   // nsh 引擎额外支持 web（静态站点）
@@ -94,11 +126,14 @@ async function runNsh(command, config, env, positionals, values, allowDirty) {
   }
   if (command === 'build') {
     if (!values.type) throw new AppShellError('build 需要 --type debug 或 --type release')
+    if (values.simulator && platform !== 'ios') throw new AppShellError('--simulator 只用于 iOS')
+    if (values.os && platform !== 'desktop') throw new AppShellError('--os 只用于 desktop')
     buildNsh(config, env, platform, { type: values.type, allowDirty, simulator: Boolean(values.simulator), os: values.os })
     return 0
   }
   if (command === 'publish') {
     if (allowDirty) throw new AppShellError('publish 不允许 --allow-dirty')
+    if (values.os && platform !== 'desktop') throw new AppShellError('--os 只用于 desktop')
     await publish(config, env, { platform, kind: values.kind, dryRun: Boolean(values['dry-run']), notes: values.notes, os: values.os, tokenEnv: values['token-env'], candidate: Boolean(values.candidate) })
     return 0
   }
@@ -173,20 +208,23 @@ async function doctor(platform, values) {
   checks.push(['Node ≥ 22.18', major > 22 || (major === 22 && minor >= 18)])
   checks.push(['git', has('git', ['--version'])])
   if (!platform || platform === 'android') {
-    const java = process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', 'java') : 'java'
+    const javaBin = process.platform === 'win32' ? 'java.exe' : 'java'
+    const java = process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', javaBin) : javaBin
     const version = spawnSync(java, ['-version'], { encoding: 'utf8' })
     checks.push(['JDK 21（JAVA_HOME）', version.status === 0 && /version "21[."]/.test(version.stderr)])
     const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT
     checks.push(['Android SDK（ANDROID_HOME）', Boolean(sdk) && fs.existsSync(path.join(sdk, 'platform-tools'))])
   }
-  if (!platform || platform === 'ios') {
+  if (platform === 'ios' || (!platform && process.platform === 'darwin')) {
     checks.push(['Xcode（xcodebuild）', has('xcodebuild', ['-version'])])
     checks.push(['CocoaPods（pod）', has('pod', ['--version'])])
     let ruby = true
     try { xcodeprojRuby() } catch { ruby = false }
     checks.push(['Ruby + xcodeproj gem', ruby])
   }
-  checks.push(['zip', has('zip', ['-v'])])
+  if (!platform || ['android', 'ios', 'miniprogram'].includes(platform)) {
+    checks.push(['zip', has('zip', ['-v'])])
+  }
   if (platform === 'harmony') {
     let resolved = null
     try { resolved = await resolveProject(process.cwd(), { envName: values.env, lockFile: values.lock }) } catch (error) { checks.push([`配置：${error.message}`, false]) }
@@ -201,14 +239,13 @@ async function doctor(platform, values) {
       createRequire(path.join(PACKAGE_ROOT, 'package.json')).resolve('miniprogram-ci/package.json')
       ci = true
     } catch {}
-    checks.push(['miniprogram-ci（随 app-shell 锁定安装）', ci])
+    checks.push(['miniprogram-ci（可选依赖，真实上传微信小程序时安装）', ci])
   } else if (platform === 'desktop') {
     const resolve = createRequire(path.join(PACKAGE_ROOT, 'package.json')).resolve
     let installed = false
     try { installed = Boolean(resolve('electron-builder/package.json')) } catch {}
     checks.push(['electron-builder', installed])
-    checks.push(['tar', has('tar', ['--version'])])
-  } else if (!platform || platform === 'nsh') {
+  } else if (platform === 'nsh') {
     checks.push(['nsh（nsh 引擎用）', has('nsh', ['--version'])])
   }
   for (const [name, ok] of checks) process.stdout.write(`${ok ? '✓' : '✗'} ${name}\n`)
@@ -225,48 +262,59 @@ export async function main(argv) {
     process.stdout.write(`${JSON.parse(fs.readFileSync(path.join(PACKAGE_ROOT, 'package.json'), 'utf8')).version}\n`)
     return 0
   }
-  const { values, positionals } = parseArgs({
-    args: rest,
-    allowPositionals: true,
-    strict: true,
-    options: {
-      env: { type: 'string' },
-      type: { type: 'string' },
-      kind: { type: 'string' },
-      notes: { type: 'string' },
-      'minimum-version': { type: 'string' },
-      revision: { type: 'string' },
-      values: { type: 'string' },
-      robot: { type: 'string' },
-      simulator: { type: 'boolean' },
-      os: { type: 'string' },
-      'allow-dirty': { type: 'boolean' },
-      'dry-run': { type: 'boolean' },
-      execute: { type: 'boolean' },
-      target: { type: 'string', multiple: true },
-      'token-env': { type: 'string' },
-      candidate: { type: 'boolean' },
-      lock: { type: 'string' },
-      out: { type: 'string' },
-      input: { type: 'string' },
-      service: { type: 'string' },
-      project: { type: 'string' },
-      version: { type: 'string' },
-      environment: { type: 'string' },
-      file: { type: 'string', multiple: true },
-      platform: { type: 'string', multiple: true },
-      architecture: { type: 'string', multiple: true },
-      format: { type: 'string', multiple: true },
-    },
-  })
   let restoreContext = () => {}
   try {
-    if (command !== 'pipeline' && (values.target || values.execute)) throw new AppShellError('--target 和 --execute 仅用于 pipeline')
+    let parsed
+    try {
+      parsed = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        strict: true,
+        options: {
+          env: { type: 'string' },
+          type: { type: 'string' },
+          kind: { type: 'string' },
+          notes: { type: 'string' },
+          'minimum-version': { type: 'string' },
+          revision: { type: 'string' },
+          values: { type: 'string' },
+          robot: { type: 'string' },
+          simulator: { type: 'boolean' },
+          clean: { type: 'boolean' },
+          os: { type: 'string' },
+          'allow-dirty': { type: 'boolean' },
+          'dry-run': { type: 'boolean' },
+          execute: { type: 'boolean' },
+          target: { type: 'string', multiple: true },
+          'token-env': { type: 'string' },
+          candidate: { type: 'boolean' },
+          lock: { type: 'string' },
+          out: { type: 'string' },
+          input: { type: 'string' },
+          service: { type: 'string' },
+          project: { type: 'string' },
+          version: { type: 'string' },
+          environment: { type: 'string' },
+          file: { type: 'string', multiple: true },
+          platform: { type: 'string', multiple: true },
+          architecture: { type: 'string', multiple: true },
+          format: { type: 'string', multiple: true },
+        },
+      })
+    } catch (error) {
+      if (typeof error?.code === 'string' && error.code.startsWith('ERR_PARSE_ARGS_')) {
+        throw new AppShellError(`命令行参数错误：${error.message}`)
+      }
+      throw error
+    }
+    const { values, positionals } = parsed
+    validateCommandFlags(command, values)
     if (command === 'plugin') return managePlugin(positionals)
     if (command === 'doctor') return await doctor(positionals[0], values)
     if (command === 'publish-file') return await publishFile(values)
     if (command === 'credentials') return packCredentialsCommand(positionals, values)
     if (command === 'apollo') return await verifyApollo(positionals, values)
+    if (!Object.hasOwn(COMMAND_FLAGS, command)) throw new AppShellError(`未知命令 ${command}\n\n${USAGE}`)
     const resolved = await resolveProject(process.cwd(), { envName: values.env, lockFile: values.lock })
     if (command === 'lock') {
       if (!values.out) throw new AppShellError('lock 需要 --out <文件>')
@@ -356,9 +404,9 @@ export async function main(argv) {
         process.stdout.write(`${JSON.stringify({ ...config, environment: env, configSource: resolved.context.provenance() ?? { source: 'file' } }, null, 2)}\n`)
         return 0
       case 'prebuild': {
-        const platform = platformArg(positionals, command)
+        const platform = platformArg(positionals, command, config)
         if (platform === 'android') prebuildAndroid(config, env, { allowDirty, type: 'debug' })
-        else if (platform === 'ios') prebuildIos(config, env, { allowDirty })
+        else if (platform === 'ios') prebuildIos(config, env, { allowDirty, type: 'debug' })
         else if (platform === 'desktop') prebuildDesktop(config, env, { allowDirty, debug: true })
         else if (platform === 'miniprogram') prebuildMiniprogram(config, env, { allowDirty })
         else if (platform === 'harmony') await prebuildHarmony(config, env, { allowDirty })
@@ -366,37 +414,41 @@ export async function main(argv) {
         return 0
       }
       case 'build': {
-        const platform = platformArg(positionals, command)
+        const platform = platformArg(positionals, command, config)
         if (platform === 'miniprogram') {
           buildMiniprogram(config, env, { allowDirty })
           return 0
         }
         if (!values.type) throw new AppShellError('build 需要 --type debug 或 --type release')
         if (values.os && platform !== 'desktop') throw new AppShellError('--os 只用于 desktop')
+        if (values.simulator && platform !== 'ios') throw new AppShellError('--simulator 只用于 iOS')
+        const clean = Boolean(values.clean)
         if (platform === 'android') {
-          if (values.simulator) throw new AppShellError('--simulator 只用于 iOS')
-          buildAndroid(config, env, { type: values.type, allowDirty })
+          buildAndroid(config, env, { type: values.type, allowDirty, clean })
         } else if (platform === 'desktop') {
           buildDesktop(config, env, { type: values.type, allowDirty, os: values.os })
         } else if (platform === 'harmony') {
           await buildHarmony(config, env, { type: values.type, allowDirty })
         } else if (platform === 'ios') {
-          buildIos(config, env, { type: values.type, allowDirty, simulator: Boolean(values.simulator) })
+          buildIos(config, env, { type: values.type, allowDirty, simulator: Boolean(values.simulator), clean })
         } else {
           throw new AppShellError(`build 不支持平台 ${platform}`)
         }
         return 0
       }
       case 'webbundle':
-        buildWebBundle(config, env, platformArg(positionals, command))
+        buildWebBundle(config, env, platformArg(positionals, command, config))
         return 0
-      case 'publish':
+      case 'publish': {
+        const platform = platformArg(positionals, command, config)
         if (allowDirty) throw new AppShellError('publish 不允许 --allow-dirty')
+        if (values.os && platform !== 'desktop') throw new AppShellError('--os 只用于 desktop')
         await publish(config, env, {
-          platform: platformArg(positionals, command), kind: values.kind, dryRun: Boolean(values['dry-run']),
+          platform, kind: values.kind, dryRun: Boolean(values['dry-run']),
           notes: values.notes, os: values.os, tokenEnv: values['token-env'], candidate: Boolean(values.candidate), robot: values.robot,
         })
         return 0
+      }
       default:
         throw new AppShellError(`未知命令 ${command}\n\n${USAGE}`)
     }

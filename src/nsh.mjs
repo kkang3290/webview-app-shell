@@ -102,9 +102,12 @@ export function buildNsh(config, env, platform, { type, allowDirty, simulator, o
   if (!['debug', 'release'].includes(type)) fail('--type 只能是 debug 或 release')
   if (type === 'release' && allowDirty) fail('release 包不允许 --allow-dirty')
   const target = nshTarget(platform, { simulator, os })
-  const { work } = prepareNsh(config, env, platform, { allowDirty })
+  const { work, commit, dirty } = prepareNsh(config, env, platform, { allowDirty })
   const out = path.join(work, '.nsh', 'out')
   run('nsh', packageArgs(config, platform, target, { type, out }), { cwd: work })
+  const after = sourceState(config.root)
+  if (after.commit !== commit) fail('构建期间源码提交发生了变化，产物来源不可信')
+  if (!dirty && after.dirty) fail('nsh package 改动了源码工作区')
   const produced = fs.existsSync(out) ? fs.readdirSync(out) : []
   const wanted = EXTENSIONS[target]
   const artifacts = []

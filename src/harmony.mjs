@@ -2,17 +2,18 @@
 // configured HTTPS site origin; API / WebSocket requests stay on the real network.
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 
 import { webVersion } from './config.mjs'
-import { buildWeb, digestDirectory, listFiles, MANIFEST_FILE } from './web.mjs'
+import { buildWeb, listFiles, MANIFEST_FILE } from './web.mjs'
 import { HARMONY_BOOTSTRAP } from '../web/harmony.js'
 import { TEMPLATES, artifactName, copyDir, fail, log, outDir, run, sha256File, writeSha256, workDir } from './util.mjs'
+import { harmonyJavaBin, resolveSigning } from './env-credentials.mjs'
 import { operationContext } from './context.mjs'
 
-const TOOLCHAIN_KEYS = ['nodeHome', 'sdkHome', 'hvigorw', 'javaHome', 'hapSignTool']
-const SIGNING_KEYS = ['storeFile', 'storePassword', 'keyAlias', 'keyPassword', 'profile', 'certpath', 'signAlg']
-const SIGN_ALGS = ['SHA256withECDSA', 'SHA384withECDSA', 'SHA256withRSA', 'SHA384withRSA']
+export { resolveToolchain, resolveSigning, validateToolchain } from './env-credentials.mjs'
+
 const SAFE_PATH = /^[A-Za-z0-9_@~+=,-]+(?:\.[A-Za-z0-9_@~+=,-]+)*(?:\/[A-Za-z0-9_@~+=,-]+(?:\.[A-Za-z0-9_@~+=,-]+)*)*$/
 const MIME = {
   html: 'text/html', js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', json: 'application/json',
@@ -28,62 +29,6 @@ export function requireHarmony(config) {
   if (config.engine !== 'webview') fail('harmony 只支持 webview 引擎（nsh 0.4.0 没有 HarmonyOS 目标）')
   if (!config.harmony) fail('appshell.config.json 没有配置 harmony；先添加 harmony 段（见 docs/config.md）')
   return config.harmony
-}
-
-function readJsonFile(file, where) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch (error) { fail(`${where} ${file} 不是可读的 JSON：${error.message}`) }
-}
-
-function exactKeys(value, keys, where) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(`${where} 必须是 JSON 对象`)
-  for (const key of Object.keys(value)) if (!keys.includes(key)) fail(`${where}.${key} 是未知字段（允许：${keys.join(', ')}）`)
-  for (const key of keys) if (typeof value[key] !== 'string' || value[key] === '') fail(`${where}.${key} 缺失或不是非空字符串`)
-}
-
-function envFile(name, purpose) {
-  const file = process.env[name]
-  if (!file) fail(`${purpose}：环境变量 ${name} 未设置（应指向本机 JSON 配置文件）`)
-  if (!path.isAbsolute(file) || !fs.statSync(file, { throwIfNoEntry: false })?.isFile()) fail(`${purpose}：${name} 必须是存在的绝对路径文件`)
-  return file
-}
-
-/** Explicit toolchain: one env var -> one JSON file with absolute paths. No PATH scanning or fallback chain. */
-export function resolveToolchain(harmony) {
-  const file = envFile(harmony.toolchainEnv, 'Harmony 工具链')
-  return validateToolchain(readJsonFile(file, 'Harmony 工具链'), `Harmony 工具链 ${file}`)
-}
-
-/** Shared by file mode (local JSON) and Apollo mode (`_tools.harmony`). */
-export function validateToolchain(tools, where) {
-  const file = where
-  exactKeys(tools, TOOLCHAIN_KEYS, where)
-  if (Object.values(tools).some(value => typeof value !== 'string' || !value.trim())) fail(`Harmony 工具链 ${file} 的路径必须是非空字符串`)
-  const checks = {
-    nodeHome: path.join(tools.nodeHome, 'bin', 'node'), sdkHome: tools.sdkHome, hvigorw: tools.hvigorw,
-    javaHome: path.join(tools.javaHome, 'bin', 'java'), hapSignTool: tools.hapSignTool,
-  }
-  for (const [key, target] of Object.entries(checks)) {
-    if (!path.isAbsolute(tools[key])) fail(`Harmony 工具链 ${key} 必须是绝对路径`)
-    if (!fs.existsSync(target)) fail(`Harmony 工具链 ${key} 不存在：${target}`)
-  }
-  return tools
-}
-
-/**
- * Signing material comes from a local JSON file referenced by env var; never from appshell.config.json.
- * Passwords are plain text here: signing is done by hap-sign-tool directly, not by Hvigor, whose
- * signingConfigs only accept DevEco-encrypted passwords bound to a machine-local material/ directory.
- */
-export function resolveSigning(harmony) {
-  if (harmony.signing === null) return null
-  const file = envFile(harmony.signing.configEnv, 'Harmony 签名')
-  const signing = readJsonFile(file, 'Harmony 签名')
-  exactKeys(signing, SIGNING_KEYS, 'Harmony 签名配置')
-  for (const key of ['storeFile', 'profile', 'certpath']) {
-    if (!path.isAbsolute(signing[key]) || !fs.existsSync(signing[key])) fail(`Harmony 签名 ${key} 必须是存在的绝对路径`)
-  }
-  if (!SIGN_ALGS.includes(signing.signAlg)) fail(`Harmony 签名 signAlg 只能是 ${SIGN_ALGS.join(' / ')}，要与证书的密钥类型一致`)
-  return signing
 }
 
 function redact(text, secrets) {
@@ -103,7 +48,7 @@ export function signHap(tools, signing, input, output) {
     '-keyAlias', signing.keyAlias, '-keyPwd', signing.keyPassword,
     '-signAlg', signing.signAlg, '-profileFile', signing.profile, '-appCertFile', signing.certpath,
     '-inFile', input, '-outFile', output]
-  const result = spawnSync(path.join(tools.javaHome, 'bin', 'java'), args, { encoding: 'utf8' })
+  const result = spawnSync(harmonyJavaBin(tools.javaHome), args, { encoding: 'utf8' })
   if (result.error || result.status !== 0 || !fs.existsSync(output)) {
     const detail = redact(`${result.stdout ?? ''}${result.stderr ?? ''}`, [signing.storePassword, signing.keyPassword]).trim()
     fail(`HAP 签名失败（hap-sign-tool sign-app${result.status === null ? '' : `，退出码 ${result.status}`}）${detail ? `\n${detail.split('\n').slice(-15).join('\n')}` : ''}`)
@@ -127,6 +72,7 @@ export function stageSite(source, destination) {
   const files = []
   const seen = new Map()
   const excluded = []
+  const hashes = new Map()
   fs.rmSync(destination, { recursive: true, force: true })
   for (const native of listFiles(source)) {
     const relative = native.split(path.sep).join('/')
@@ -135,21 +81,37 @@ export function stageSite(source, destination) {
     const folded = relative.toLowerCase()
     if (seen.has(folded)) fail(`Web 产物路径只差大小写，HAP 资源会冲突：${seen.get(folded)} / ${relative}`)
     seen.set(folded, relative)
+    const src = path.join(source, ...relative.split('/'))
     const target = path.join(destination, ...relative.split('/'))
     fs.mkdirSync(path.dirname(target), { recursive: true })
-    fs.copyFileSync(path.join(source, native), target)
-    if (relative !== MANIFEST_FILE) files.push(relative)
+    fs.copyFileSync(src, target)
+    if (relative !== MANIFEST_FILE) {
+      files.push(relative)
+      hashes.set(relative, sha256File(target))
+    }
   }
   if (!files.includes('index.html')) fail('Web 产物缺少 index.html')
-  return { files, excluded }
+  return { files, excluded, hashes }
+}
+
+function digestFromHashes(files, hashes) {
+  const hash = createHash('sha256')
+  for (const relative of files) {
+    hash.update(relative)
+    hash.update('\0')
+    hash.update(hashes.get(relative))
+    hash.update('\n')
+  }
+  return hash.digest('hex')
 }
 
 function ets(value) { return JSON.stringify(value) }
 
-function webBundleSource({ origin, files, siteDir, harmony, info }) {
+function webBundleSource({ origin, files, siteDir, hashes, harmony, info }) {
   const entries = files.map(file => {
     const mime = mimeOf(file)
-    return `  { path: ${ets(`/${file}`)}, resource: ${ets(`site/${file}`)}, mime: ${ets(TEXT_MIME.test(mime) ? `${mime};charset=utf-8` : mime)}, sha256: ${ets(sha256File(path.join(siteDir, file)))} }`
+    const digest = hashes?.get(file) ?? sha256File(path.join(siteDir, ...file.split('/')))
+    return `  { path: ${ets(`/${file}`)}, resource: ${ets(`site/${file}`)}, mime: ${ets(TEXT_MIME.test(mime) ? `${mime};charset=utf-8` : mime)}, sha256: ${ets(digest)} }`
   })
   return [
     '// Generated by appshell. Do not edit.',
@@ -249,8 +211,10 @@ export async function prebuildHarmony(config, env, { allowDirty }) {
   copyDir(path.join(TEMPLATES, 'harmony', 'project'), dir)
   const siteDir = path.join(dir, 'entry/src/main/resources/rawfile/site')
   const staged = stageSite(web.dir, siteDir)
-  const manifest = { ...web.manifest, bundleSha256: digestDirectory(siteDir) }
-  fs.writeFileSync(path.join(siteDir, MANIFEST_FILE), JSON.stringify(manifest, null, 2) + '\n')
+  const manifest = { ...web.manifest, bundleSha256: digestFromHashes(staged.files, staged.hashes) }
+  const manifestText = JSON.stringify(manifest, null, 2) + '\n'
+  fs.writeFileSync(path.join(siteDir, MANIFEST_FILE), manifestText)
+  staged.hashes.set(MANIFEST_FILE, createHash('sha256').update(manifestText).digest('hex'))
   if (staged.excluded.length) log(`Harmony 未打包 ${staged.excluded.length} 个隐藏文件或 source map；清单摘要按实际打包文件计算`)
   const info = {
     protocolVersion: 1, platform: 'harmony', id: harmony.bundleName, name: config.app.name,
@@ -259,7 +223,7 @@ export async function prebuildHarmony(config, env, { allowDirty }) {
   }
   fs.mkdirSync(path.join(dir, 'entry/src/main/ets/generated'), { recursive: true })
   fs.writeFileSync(path.join(dir, 'entry/src/main/ets/generated/WebBundle.ets'),
-    webBundleSource({ origin: target.siteOrigin, files: [MANIFEST_FILE, ...staged.files], siteDir, harmony, info }))
+    webBundleSource({ origin: target.siteOrigin, files: [MANIFEST_FILE, ...staged.files], siteDir, hashes: staged.hashes, harmony, info }))
   fs.writeFileSync(path.join(dir, 'entry/src/main/ets/generated/BridgeScript.ets'), bridgeScript())
   projectFiles(config, harmony, dir)
   copyIcon(config, harmony, dir)
@@ -295,28 +259,42 @@ export function verifyHap(hap, { harmony, manifest, files }) {
 function verifySignature(hap, tools) {
   const tmp = fs.mkdtempSync(path.join(path.dirname(hap), '.verify-'))
   try {
-    const result = spawnSync(path.join(tools.javaHome, 'bin', 'java'), ['-jar', tools.hapSignTool, 'verify-app', '-inFile', hap,
+    const result = spawnSync(harmonyJavaBin(tools.javaHome), ['-jar', tools.hapSignTool, 'verify-app', '-inFile', hap,
       '-outCertChain', path.join(tmp, 'chain.cer'), '-outProfile', path.join(tmp, 'profile.p7b')], { encoding: 'utf8' })
-    if (result.status !== 0) fail('HAP 签名校验失败（hap-sign-tool verify-app）')
+    if (result.error || result.status !== 0) {
+      const detail = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim()
+      fail(`HAP 签名校验失败（hap-sign-tool verify-app${result.status === null ? '' : `，退出码 ${result.status}`}）${detail ? `\n${detail.split('\n').slice(-15).join('\n')}` : ''}`)
+    }
   } finally { fs.rmSync(tmp, { recursive: true, force: true }) }
+}
+
+function runHvigor(hvigorw, args, options) {
+  if (process.platform === 'win32' && /\.(bat|cmd)$/i.test(hvigorw)) {
+    run(process.env.ComSpec || 'cmd.exe', ['/c', hvigorw, ...args], options)
+  } else {
+    run(hvigorw, args, options)
+  }
 }
 
 export async function buildHarmony(config, env, { type, allowDirty }) {
   const harmony = requireHarmony(config)
   if (!['debug', 'release'].includes(type)) fail('--type 只能是 debug 或 release')
   if (type === 'release' && allowDirty) fail('release 包不允许 --allow-dirty')
-  // All prerequisites are checked before any Web build or project generation.
+  // All prerequisites are checked in-memory before any Web build or project generation.
   // debug never signs (anyone can check a build without key material); release always signs.
   const ctx = operationContext()
   const tools = ctx.harmonyToolchain(harmony)
-  let signing = null
-  if (type === 'release') {
-    if (ctx.source === 'file' && harmony.signing === null) fail('release HAP 需要签名：在 harmony.signing.configEnv 写环境变量名，并让它指向签名 JSON（见 docs/harmony.md）')
-    signing = await ctx.harmonySigning(harmony)
-  }
+  const shouldSign = type === 'release'
+  if (shouldSign) ctx.checkHarmonySigning(harmony)
   const built = await prebuildHarmony(config, env, { allowDirty })
-  const pathEnv = [path.join(tools.nodeHome, 'bin'), path.join(tools.javaHome, 'bin'), process.env.PATH].join(path.delimiter)
-  run(tools.hvigorw, ['--mode', 'module', '-p', 'product=default', '-p', 'module=entry@default', '-p', `buildMode=${type}`, 'assembleHap', '--no-daemon'], {
+  const pathParts = [
+    ...(process.platform === 'win32' ? [tools.nodeHome] : []),
+    path.join(tools.nodeHome, 'bin'),
+    path.join(tools.javaHome, 'bin'),
+    process.env.PATH,
+  ].filter(Boolean)
+  const pathEnv = pathParts.join(path.delimiter)
+  runHvigor(tools.hvigorw, ['--mode', 'module', '-p', 'product=default', '-p', 'module=entry@default', '-p', `buildMode=${type}`, 'assembleHap', '--no-daemon'], {
     cwd: built.dir,
     env: { ...process.env, NODE_HOME: tools.nodeHome, DEVECO_SDK_HOME: tools.sdkHome, JAVA_HOME: tools.javaHome, PATH: pathEnv },
   })
@@ -324,18 +302,20 @@ export async function buildHarmony(config, env, { type, allowDirty }) {
   if (!fs.existsSync(unsigned)) fail(`Hvigor 没有产出 ${path.relative(built.dir, unsigned)}`)
   verifyHap(unsigned, { harmony, manifest: built.manifest, files: built.files })
   let produced = unsigned
-  if (signing) {
+  if (shouldSign) {
     produced = path.join(path.dirname(unsigned), 'entry-default-appshell-signed.hap')
-    signHap(tools, signing, unsigned, produced)
+    await ctx.withHarmonySigning(harmony, signing => {
+      signHap(tools, signing, unsigned, produced)
+    })
     verifySignature(produced, tools)
     verifyHap(produced, { harmony, manifest: built.manifest, files: built.files })
   }
-  const suffix = `-${type}${signing ? '' : '-unsigned'}.hap`
+  const suffix = `-${type}${shouldSign ? '' : '-unsigned'}.hap`
   const file = path.join(outDir(config), artifactName(config, 'harmony', harmony.version, env.name, suffix))
   fs.copyFileSync(produced, file)
   const sha = writeSha256(file)
-  log(`HAP：${file}\nSHA-256：${sha}${signing ? '' : '\n未签名：只能用于检查构建结果，不能安装或发布；要装机用 --type release（需要签名）'}`)
-  return { file, signed: Boolean(signing), sha256: sha }
+  log(`HAP：${file}\nSHA-256：${sha}${shouldSign ? '' : '\n未签名：只能用于检查构建结果，不能安装或发布；要装机用 --type release（需要签名）'}`)
+  return { file, signed: shouldSign, sha256: sha }
 }
 
 export function doctorHarmony(config) {

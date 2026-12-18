@@ -5,7 +5,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 
-import { run, fail } from './util.mjs'
+import { run, fail, sha256File } from './util.mjs'
 import { webVersion } from './config.mjs'
 import { operationContext } from './context.mjs'
 
@@ -71,15 +71,14 @@ export function buildWeb(config, { platform, env, appId, build, allowDirty, web 
   return { dir, manifest }
 }
 
-/** 目录摘要：按相对路径排序，逐个文件 sha256。与打包方式无关，同内容同摘要。 */
+/** 目录摘要：按 POSIX 相对路径排序，逐个文件流式 sha256。与打包方式和操作系统无关，同内容同摘要。 */
 export function digestDirectory(dir) {
   const hash = createHash('sha256')
   for (const relative of listFiles(dir)) {
     if (relative === MANIFEST_FILE) continue
-    const content = fs.readFileSync(path.join(dir, relative))
-    hash.update(relative.split(path.sep).join('/'))
+    hash.update(relative)
     hash.update('\0')
-    hash.update(createHash('sha256').update(content).digest('hex'))
+    hash.update(sha256File(path.join(dir, ...relative.split('/'))))
     hash.update('\n')
   }
   return hash.digest('hex')
@@ -87,11 +86,12 @@ export function digestDirectory(dir) {
 
 export function listFiles(dir, prefix = '') {
   const out = []
-  for (const entry of fs.readdirSync(path.join(dir, prefix), { withFileTypes: true })) {
-    const relative = path.join(prefix, entry.name)
+  const current = prefix ? path.join(dir, ...prefix.split('/')) : dir
+  for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+    const relative = prefix ? `${prefix}/${entry.name}` : entry.name
     if (entry.isDirectory()) out.push(...listFiles(dir, relative))
     else if (entry.isFile()) out.push(relative)
     else fail(`Web 产物里不允许符号链接或特殊文件：${relative}`)
   }
-  return out.sort()
+  return prefix ? out : out.sort()
 }

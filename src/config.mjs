@@ -1,11 +1,12 @@
 // WebView 平台按需启用。已启用的平台严格校验配置，不从环境变量猜测缺失字段。
 import fs from 'node:fs'
 import path from 'node:path'
-import { validateMiniProgramPath, validateMiniProgramOrigin } from '../templates/miniprogram/miniprogram/lib/web-path-core.js'
+import { validateMiniProgramPath } from '../templates/miniprogram/miniprogram/lib/web-path-core.js'
 import { validateHarmony } from './harmony-config.mjs'
 import { validRules } from '../templates/desktop/lib/update-policy.js'
 import { BRIDGE_VERSION, CAPABILITIES, loadPlugins } from './plugins.mjs'
-import { httpsUrl, permissionNames, validSettings } from '../web/config-schema.js'
+import { httpsUrl as webHttpsUrl, permissionNames, validSettings } from '../web/config-schema.js'
+import { createSchema } from './schema.mjs'
 
 export const CONFIG_FILE = 'appshell.config.json'
 // iOS 权限说明键（notifications 不需要说明文字）
@@ -46,40 +47,9 @@ function fail(where, message) {
   throw new ConfigError(`${CONFIG_FILE} ${where}: ${message}`)
 }
 
-function object(value, where) {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) fail(where, '必须是对象')
-  return value
-}
-
-function only(value, where, required, optional = []) {
-  const keys = [...required, ...optional]
-  for (const key of Object.keys(value)) {
-    if (!keys.includes(key)) fail(`${where}.${key}`, `未知字段（允许：${keys.join(', ')}）`)
-  }
-  for (const key of required) {
-    if (!(key in value)) fail(`${where}.${key}`, '缺失')
-  }
-}
-
-function string(value, where, pattern, hint) {
-  if (typeof value !== 'string' || value.trim() !== value || value === '') fail(where, '必须是非空字符串且无首尾空白')
-  if (pattern && !pattern.test(value)) fail(where, hint ?? `格式不符合 ${pattern}`)
-  return value
-}
-
-function integer(value, where, min, max) {
-  if (!Number.isInteger(value) || value < min || value > max) fail(where, `必须是 ${min}..${max} 的整数`)
-  return value
-}
-
-function boolean(value, where) {
-  if (typeof value !== 'boolean') fail(where, '必须是 true / false')
-  return value
-}
-
-function nullable(value, where, check) {
-  return value === null ? null : check(value, where)
-}
+const {
+  object, only, string, multilineString, integer, boolean, nullable, relativePath, httpsOrigin, httpsUrl,
+} = createSchema(fail)
 
 const APP_ID = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/
 const BUNDLE_ID = /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/
@@ -90,17 +60,6 @@ const ROUTE = /^\/[A-Za-z0-9\-_/]*$/
 const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/
 const ENV_VAR = /^[A-Z][A-Z0-9_]*$/
 const QUERY = /^[A-Za-z0-9_-]+(=[A-Za-z0-9_-]+)?$/
-
-function relativePath(value, where) {
-  string(value, where)
-  if (path.isAbsolute(value) || value.split(/[\\/]/).includes('..')) fail(where, '必须是仓库内的相对路径')
-  return value
-}
-
-function httpsOrigin(value, where) {
-  if (!validateMiniProgramOrigin(value)) fail(where, '必须是合法 HTTPS origin（不含路径、凭据、查询参数）')
-  return value
-}
 
 function validateUpdate(hot, where, keys) {
   only(hot, where, keys, ['compatibility', 'rollout'])
@@ -139,7 +98,7 @@ function validateRelease(value) {
   if (value === null) return
   const release = object(value, 'release')
   only(release, 'release', ['artifactService', 'artifactProject'])
-  string(release.artifactService, 'release.artifactService', /^https:\/\/[a-z0-9.-]+(:\d+)?$/, 'Artifact Service 地址，例如 https://artifacts.example.com')
+  httpsOrigin(release.artifactService, 'release.artifactService')
   string(release.artifactProject, 'release.artifactProject', SLUG, 'Artifact Service 项目 slug')
 }
 
@@ -192,7 +151,7 @@ function validateMobileUpdate(config, platform) {
   if (platform === 'ios') string(hot.bundleAppId, where + '.bundleAppId', BUNDLE_ID, '接受的热更新包的 appId')
   const urls = object(hot.latestUrl, where + '.latestUrl')
   for (const name of Object.keys(config.environments)) {
-    string(urls[name], `${where}.latestUrl.${name}`, /^https:\/\/[^\s"\\]+$/, '该环境查询最新热更新包的 https 地址')
+    httpsUrl(urls[name], `${where}.latestUrl.${name}`)
   }
   for (const name of Object.keys(urls)) {
     if (!Object.hasOwn(config.environments, name)) fail(`${where}.latestUrl.${name}`, '不是已声明的环境')
@@ -214,6 +173,7 @@ function parseWebviewConfig(input, root, mode) {
     if (!['auto', 'manual'].includes(settings.readiness)) fail('diagnostics.readiness', '必须是 auto 或 manual')
   }
   const miniprogramEnabled = config.miniprogram !== undefined && config.miniprogram !== null
+  const harmonyEnabled = config.harmony !== undefined && config.harmony !== null
 
   validateApp(config.app)
 
@@ -240,7 +200,7 @@ function parseWebviewConfig(input, root, mode) {
       const sources = object(env.backgroundJobs, at)
       if (!has('backgroundJobs') || Object.keys(sources).length > 32) fail(at, '需启用 backgroundJobs，最多 32 个数据源')
       for (const [key, url] of Object.entries(sources)) {
-        if (!/^[a-z][a-z0-9-]{0,31}$/.test(key) || !httpsUrl(url) || url.includes('?') || url.length > 1024) {
+        if (!/^[a-z][a-z0-9-]{0,31}$/.test(key) || !webHttpsUrl(url) || url.includes('?') || url.length > 1024) {
           fail(at, '需要命名的 HTTPS 公开地址，不支持查询参数')
         }
       }
@@ -254,11 +214,11 @@ function parseWebviewConfig(input, root, mode) {
         const urls = object(settings.url, at + '.url')
         if (!Object.keys(urls).length) fail(at + '.url', '需要至少一个平台地址')
         for (const [platform, url] of Object.entries(urls)) {
-          if (!['android', 'ios', 'desktop'].includes(platform) || !config[platform] || !httpsUrl(url)) {
+          if (!['android', 'ios', 'desktop'].includes(platform) || !config[platform] || !webHttpsUrl(url)) {
             fail(at + '.url.' + platform, '需要已配置的原生平台和不含凭据的 HTTPS 地址')
           }
         }
-      } else if (settings.url !== null && !httpsUrl(settings.url)) {
+      } else if (settings.url !== null && !webHttpsUrl(settings.url)) {
         fail(at + '.url', '需要不含凭据的 HTTPS 地址、平台地址映射或 null')
       }
       integer(settings.ttlSeconds, at + '.ttlSeconds', 1, 86400)
@@ -272,10 +232,7 @@ function parseWebviewConfig(input, root, mode) {
         if (!['android', 'ios', 'desktop'].includes(target) || !config[target]) fail(at, '需要已配置的原生目标')
         only(object(value, at), at, ['manifestUrl', 'storeUrl'])
         for (const key of ['manifestUrl', 'storeUrl']) {
-          const raw = string(value[key], at + '.' + key)
-          let url
-          try { url = new URL(raw) } catch {}
-          if (url?.protocol !== 'https:' || url.username || url.password) fail(at + '.' + key, '需要不含凭据的 HTTPS 地址')
+          httpsUrl(value[key], at + '.' + key)
         }
       }
     }
@@ -294,9 +251,8 @@ function parseWebviewConfig(input, root, mode) {
       const desktop = object(env.desktop, `environments.${name}.desktop`)
       only(desktop, `environments.${name}.desktop`, ['apiTarget', 'publicOrigin', 'buildEnv'])
       // 对外链接（分享、OAuth 回调）用的公网站点地址：桌面页面跑在本地站点，自己的 origin 发出去没人打得开
-      string(desktop.publicOrigin, `environments.${name}.desktop.publicOrigin`, /^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/, '公网站点地址，如 https://example.com')
-      string(desktop.apiTarget, `environments.${name}.desktop.apiTarget`, /^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/,
-        '后端地址，形如 https://api.example.com（无路径，必须 https）')
+      httpsOrigin(desktop.publicOrigin, `environments.${name}.desktop.publicOrigin`)
+      httpsOrigin(desktop.apiTarget, `environments.${name}.desktop.apiTarget`)
       validateBuildEnv(env.desktop.buildEnv, `environments.${name}.desktop.buildEnv`)
     }
   }
@@ -457,12 +413,17 @@ function parseWebviewConfig(input, root, mode) {
     })
   }
 
-  if ('harmony' in config) validateHarmony(config, fail, mode)
+  if (harmonyEnabled) validateHarmony(config, fail, mode)
 
   validateRelease(config.release)
 
-  // Callers check `config.miniprogram === null` for "not enabled"; an omitted block means the same.
-  const result = { ...config, miniprogram: miniprogramEnabled ? config.miniprogram : null, root }
+  // Callers check `config.miniprogram === null` / `config.harmony === null` for "not enabled".
+  const result = {
+    ...config,
+    miniprogram: miniprogramEnabled ? config.miniprogram : null,
+    harmony: harmonyEnabled ? config.harmony : null,
+    root,
+  }
   Object.defineProperty(result, 'pluginSpecs', { value: pluginSpecs })
   return Object.freeze(result)
 }
@@ -531,7 +492,7 @@ function validateAndroid(config, mode) {
     list('dependencies', 'Maven 坐标，版本写死').forEach((dep, i) =>
       string(dep, `${where}.dependencies[${i}]`, /^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[0-9][A-Za-z0-9_.+-]*$/, 'group:artifact:version，不允许动态版本'))
     list('repositories', '额外的 Maven 仓库（https）').forEach((url, i) =>
-      string(url, `${where}.repositories[${i}]`, /^https:\/\/[^\s"'\\]+$/, 'https 地址'))
+      httpsUrl(url, `${where}.repositories[${i}]`))
     for (const [key, val] of Object.entries(object(ext.manifestPlaceholders, `${where}.manifestPlaceholders`))) {
       string(key, `${where}.manifestPlaceholders 键 ${key}`, /^[A-Z][A-Z0-9_]*$/, '大写字母、数字、_')
       string(val, `${where}.manifestPlaceholders.${key}`, /^[^"\\$]{0,200}$/)
@@ -590,7 +551,7 @@ function validateIos(config, declared, has, pluginSpecs) {
       only(object(item, `${where}.buildScripts[${i}]`), `${where}.buildScripts[${i}]`, ['name', 'script'])
       string(item.name, `${where}.buildScripts[${i}].name`)
       // 脚本内可用 Xcode 的构建变量与 $APPSHELL_EXTENSION_DIR（扩展目录在工程里的副本）
-      string(item.script, `${where}.buildScripts[${i}].script`)
+      multilineString(item.script, `${where}.buildScripts[${i}].script`)
     })
   })
   boolean(ios.nativeHttp, 'ios.nativeHttp')

@@ -43,7 +43,7 @@ async function readBounded(response) {
 export async function requestNamespace({ endpoint, appId, cluster, namespace, secret, fetchImpl = fetch, now }) {
   let base
   try { base = new URL(endpoint) } catch { fail(`Apollo 端点无效：${endpoint}`) }
-  if (base.protocol !== 'https:' || base.pathname !== '/' || base.search || base.username) fail(`Apollo 端点必须是 HTTPS origin：${endpoint}`)
+  if (base.protocol !== 'https:' || base.pathname !== '/' || base.search || base.hash || base.username || base.password) fail(`Apollo 端点必须是 HTTPS origin：${endpoint}`)
   const pathname = apolloPath(appId, cluster, namespace)
   let response
   try {
@@ -51,8 +51,9 @@ export async function requestNamespace({ endpoint, appId, cluster, namespace, se
       method: 'GET', redirect: 'manual', headers: apolloHeaders(appId, pathname, secret, now),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     })
-  } catch {
-    fail(`Apollo 连接失败：${appId}/${namespace}（${base.origin}）`)
+  } catch (error) {
+    const code = error?.cause?.code || error?.code || error?.name
+    fail(`Apollo 连接失败：${appId}/${namespace}（${base.origin}${code ? `，${code}` : ''}）`)
   }
   if (response.status !== 200) {
     await response.body?.cancel?.().catch(() => {})

@@ -5,11 +5,13 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 
 import { buildWeb, sourceState } from './web.mjs'
-import { ascKeyFromEnv } from './ios.mjs'
+import { ascKeyFromEnv } from './env-credentials.mjs'
 import { operationContext } from './context.mjs'
 import { runtimeInfo, pluginsFor, supportsGroup } from './plugins.mjs'
 import { IOS_USAGE_KEYS } from './config.mjs'
-import { TEMPLATES, fail, log, run, copyDir, workDir, outDir, artifactName, writeSha256 } from './util.mjs'
+import { TEMPLATES, fail, log, run, copyDir, workDir, outDir, asciiAppName, artifactName, writeSha256 } from './util.mjs'
+
+export { signingFromEnv } from './env-credentials.mjs'
 
 const TEMPLATE = path.join(TEMPLATES, 'desktop')
 // 外壳钉死的 Electron 版本：electron-builder 按它下载对应平台的运行时（不装 electron 这个 npm 包，
@@ -55,21 +57,6 @@ export function desktopShellJson(config, env, { debug }) {
 }
 
 /**
- * 签名身份只从环境变量来（证书在打包机上，不进配置文件）：
- *   APPSHELL_MAC_IDENTITY   macOS Developer ID 证书名（不带 "Developer ID Application:" 前缀）。同时给了
- *                           APPSHELL_ASC_KEY_PATH / _ID / _ISSUER_ID（与 iOS 同一组）就顺带公证；只签名不公证的包首次打开仍会被拦
- *   APPSHELL_MAC_KEYCHAIN   可选：证书所在的钥匙串文件（打包专用钥匙串），不给就用默认搜索列表
- *   APPSHELL_WIN_CERT_SHA1  Windows 证书存储里代码签名证书的 SHA-1 指纹（如 DigiCert KeyLocker certsync 后的证书）
- * 都没给就不签：mac 包补 ad-hoc 签名，首次打开要右键「打开」。
- */
-export function signingFromEnv(env = process.env) {
-  return {
-    ...(env.APPSHELL_MAC_IDENTITY ? { macIdentity: env.APPSHELL_MAC_IDENTITY } : {}),
-    ...(env.APPSHELL_WIN_CERT_SHA1 ? { winCertSha1: env.APPSHELL_WIN_CERT_SHA1.trim() } : {}),
-  }
-}
-
-/**
  * electron-builder 认 APPLE_API_KEY 这组变量做公证；从 App Store Connect 密钥映射过去。
  * 文件模式下已经显式给了的不覆盖；Apollo 模式只用 Apollo 的 appleAsc 凭据（key 由调用方传入）。
  */
@@ -98,7 +85,7 @@ export const RELEASE_FUSES = {
 }
 
 export function builderConfig(config, { debug, targets, signing = {} }) {
-  const name = config.app.name.replace(/[^A-Za-z0-9]+/g, '')
+  const name = asciiAppName(config)
   if (signing.winCertSha1 !== undefined && !/^[a-f\d]{40}$/i.test(signing.winCertSha1)) {
     fail('APPSHELL_WIN_CERT_SHA1 必须是代码签名证书的 40 位 SHA-1 指纹')
   }
@@ -138,7 +125,7 @@ export function builderConfig(config, { debug, targets, signing = {} }) {
         signtoolOptions: {
           certificateSha1: signing.winCertSha1,
           signingHashAlgorithms: ['sha256'],
-          rfc3161TimeStampServer: 'http://timestamp.digicert.com',
+          rfc3161TimeStampServer: 'https://timestamp.digicert.com',
         },
       } : {}),
     },
@@ -263,13 +250,20 @@ export function buildDesktop(config, env, { type, allowDirty, os = process.platf
   const baseEnv = ctx.source === 'apollo'
     ? Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(APPLE_|CSC_|WIN_CSC_)/.test(k)))
     : process.env
-  const notarize = signing.macIdentity ? notarizeEnv(baseEnv, ctx.source === 'apollo' ? ctx.ascKey() : undefined) : null
-  run(process.execPath, [cli, '--config', builderFile, '--projectDir', work, os === 'darwin' ? '--mac' : '--win', '--publish', 'never'], {
-    cwd: work,
-    // 没指定签名证书时不去钥匙串里自动找（会挑到不相干的证书）。
-    env: { ...baseEnv, ...(signing.macIdentity ? notarize : { CSC_IDENTITY_AUTO_DISCOVERY: 'false' }),
-      ...(signing.macIdentity && macKeychain ? { CSC_KEYCHAIN: macKeychain } : {}) },
-  })
+  const runBuilder = notarize => {
+    run(process.execPath, [cli, '--config', builderFile, '--projectDir', work, os === 'darwin' ? '--mac' : '--win', '--publish', 'never'], {
+      cwd: work,
+      // 没指定签名证书时不去钥匙串里自动找（会挑到不相干的证书）。
+      env: { ...baseEnv, ...(signing.macIdentity ? notarize : { CSC_IDENTITY_AUTO_DISCOVERY: 'false' }),
+        ...(signing.macIdentity && macKeychain ? { CSC_KEYCHAIN: macKeychain } : {}) },
+    })
+  }
+  if (signing.macIdentity && ctx.source === 'apollo') {
+    ctx.withAscKey(key => runBuilder(notarizeEnv(baseEnv, key)))
+  } else {
+    const notarize = signing.macIdentity ? notarizeEnv(baseEnv, undefined) : null
+    runBuilder(notarize)
+  }
   const release = path.join(work, 'release')
   const out = outDir(config)
   const artifacts = []
@@ -282,7 +276,7 @@ export function buildDesktop(config, env, { type, allowDirty, os = process.platf
   }
   for (const name of fs.readdirSync(release)) {
     if (!/\.(dmg|exe)$/.test(name)) continue
-    const archOf = /arm64/.test(name) ? 'arm64' : 'x64'
+    const archOf = /-arm64\.dmg$/i.test(name) ? 'arm64' : 'x64'
     const target = path.join(out, artifactName(config, `desktop-${os === 'darwin' ? 'mac' : 'win'}-${archOf}`,
       config.desktop.version, env.name, path.extname(name)))
     fs.copyFileSync(path.join(release, name), target)
