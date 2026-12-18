@@ -1,8 +1,12 @@
 import { ShellError } from './bridge.js'
 
 const scopes = new WeakMap()
+function validScope(env) {
+  return typeof env === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(env) && !env.includes('..') ? env : 'default'
+}
+
 export function bindSecureStorage(w, env) {
-  if (w) scopes.set(w, env ?? 'default')
+  if (w) scopes.set(w, validScope(env))
 }
 
 function name(key) {
@@ -14,9 +18,15 @@ function name(key) {
 
 export function createSecureStorage(call) {
   return {
-    async isAvailable(_, control) { return call('ShellSecureStorage.isAvailable', {}, control) },
+    async isAvailable(_, control) {
+      const result = await call('ShellSecureStorage.isAvailable', {}, control)
+      if (typeof result?.available !== 'boolean') throw new ShellError('INVALID_RESULT', '安全存储响应异常')
+      return result
+    },
     async get(key, control) {
-      const { value } = await call('ShellSecureStorage.get', { key: name(key) }, control)
+      const result = await call('ShellSecureStorage.get', { key: name(key) }, control)
+      if (!result || typeof result !== 'object') throw new ShellError('INVALID_RESULT', '安全存储响应异常')
+      const { value } = result
       if (value !== null && typeof value !== 'string') throw new ShellError('INVALID_RESULT', '安全存储响应异常')
       return value
     },

@@ -47,28 +47,43 @@ export function createAccess(dialogs) {
     async ensure(options, control) {
       const selected = selection(options)
       if (!options?.names?.length) throw new ShellError('INVALID_ARGUMENT', '请明确指定需要申请的权限')
-      const w = window
+      const rationale = options.rationale
+      if (rationale !== undefined && (typeof rationale !== 'string' || !rationale.trim() || rationale.length > 100)) {
+        throw new ShellError('INVALID_ARGUMENT', '权限说明须为 1 到 100 个非空字符')
+      }
+      const w = globalThis.window
+      const started = Date.now()
       // 系统弹窗串行执行，轮到当前请求后再读权限，避免反复提示。
       let expired = false
-      const rationale = options.rationale
       const perform = async () => {
         if (expired) return
         const before = await inspect(selected)
         if (expired || !before.prompt.length) return before
         if (rationale !== undefined) {
-          const { confirmed } = await dialogs.confirm({ title: rationale }, control)
+          let dialogControl = control
+          if (control?.timeoutMs) {
+            const remaining = control.timeoutMs - (Date.now() - started)
+            if (remaining <= 0) throw new ShellError('TIMEOUT', '调用超时')
+            dialogControl = { ...control, timeoutMs: remaining }
+          }
+          const { confirmed } = await dialogs.confirm({ title: rationale }, dialogControl)
           if (expired || !confirmed) return before
         }
+        if (expired) return before
         await nativeCall('Permissions', 'request', { names: before.prompt })
         return inspect(selected)
       }
+      let release
+      const done = new Promise(resolve => { release = resolve })
+      const previous = requests.get(w) ?? Promise.resolve()
+      const slot = previous.then(() => done)
+      requests.set(w, slot)
       try {
-        return await invoke(() => {
-          const result = (requests.get(w) ?? Promise.resolve()).then(perform)
-          requests.set(w, result.catch(() => {}))
-          return result
-        }, control)
-      } finally { expired = true }
+        return await invoke(() => previous.then(perform), control)
+      } finally {
+        expired = true
+        release()
+      }
     },
     async watch(options) {
       const selected = selection(options)

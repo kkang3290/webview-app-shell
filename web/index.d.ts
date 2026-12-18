@@ -10,6 +10,7 @@ export interface HarmonyShellInfo {
   siteOrigin: string
   environment: string
   plugins: readonly ('App' | 'Permissions' | 'WebRecording')[]
+  permissions?: readonly ShellPermissionName[]
 }
 /** Synchronous, origin-validated host identity; undefined outside the trusted Harmony main frame. */
 export function harmonyShellInfo(): HarmonyShellInfo | undefined
@@ -72,7 +73,7 @@ export interface NativeInput {
   active: boolean
 }
 export function listNativeInputs(): Promise<NativeInput[]>
-export function onNativeInputsChanged(callback: (inputs: NativeInput[]) => void): Promise<() => void>
+export function onNativeInputsChanged(callback: (inputs: NativeInput[]) => void): Promise<Unsubscribe>
 
 export function nativeRecorderAvailable(): boolean
 export function startNativeRecording(options: {
@@ -126,7 +127,7 @@ export function removeBackgroundUpload(id: string): Promise<void>
 export function onBackgroundUpload(handlers: {
   onProgress?(event: { id: string; sent: number; total: number }): void
   onState?(record: BackgroundUploadRecord): void
-}): Promise<() => void>
+}): Promise<Unsubscribe>
 export function waitForBackgroundUpload(id: string, options?: { pollMs?: number }): Promise<BackgroundUploadRecord>
 
 export interface PushToken { provider: 'jpush' | 'getui' | 'apns'; token: string; environment?: 'development' | 'production' }
@@ -144,7 +145,7 @@ export function onPush(handlers: {
   onOpened?(notification: PushNotification): void
   /** Android 透传消息（极光 / 个推，不弹通知） */
   onMessage?(message: PushNotification): void
-}): Promise<() => void>
+}): Promise<Unsubscribe>
 
 export type ScreenCaptureState = 'requesting' | 'sharing' | 'stopped' | 'failed' | 'denied'
 export interface ScreenCaptureCapabilities {
@@ -178,7 +179,7 @@ export function screenCaptureCapabilities(): Promise<ScreenCaptureCapabilities |
 export function startScreenCapture(options: ScreenCaptureStart): Promise<{ state: ScreenCaptureState }>
 export function stopScreenCapture(): Promise<{ state: ScreenCaptureState }>
 export function screenCaptureState(): Promise<{ state: ScreenCaptureState }>
-export function onScreenCaptureState(callback: (state: ScreenCaptureState) => void): Promise<() => void>
+export function onScreenCaptureState(callback: (state: ScreenCaptureState) => void): Promise<Unsubscribe>
 export function listScreenSources(options?: { types?: ('screen' | 'window')[]; thumbnailWidth?: number; icons?: boolean; includeOwnWindows?: boolean }): Promise<ScreenSource[]>
 export function snapshotScreenSource(sourceId: string, options?: { maxWidth?: number; quality?: number }): Promise<{ image: string; width: number; height: number }>
 export function captureScreenSource(sourceId: string, constraints?: DisplayMediaStreamOptions): Promise<MediaStream>
@@ -209,6 +210,7 @@ export interface ShellInfo {
   environment: string | null
   capabilities: readonly string[]
   plugins: readonly PluginDescriptor[]
+  permissions?: readonly ShellPermissionName[]
 }
 export interface DeviceInfo {
   os: string
@@ -365,7 +367,7 @@ export interface PaymentAdapter {
   query(options: { id: string }): PaymentResult | Promise<PaymentResult>
 }
 export interface WechatPaymentAdapter extends Omit<PaymentAdapter, 'authorize'> {
-  prepay(options: { id: string }): Promise<PaymentIdentity & {
+  prepay(options: { id: string; signal: AbortSignal }): MaybeAsync<PaymentIdentity & {
     request: {
       appid: string; partnerid: string; prepayid: string; noncestr: string
       package: 'Sign=WXPay'; timestamp: string; sign: string
@@ -434,7 +436,7 @@ export interface Shell {
   dialogs: {
     alert: Action<DialogOptions, { confirmed: boolean }>
     confirm: Action<DialogOptions & { cancel?: string }, { confirmed: boolean }>
-    choose: Action<{ title: string; choices: string[]; cancel?: string }, { index: number | null }>
+    choose: Action<{ title: string; message?: string; choices: string[]; cancel?: string }, { index: number | null }>
   }
   payments: {
     configure(adapter: PaymentAdapter): void
@@ -474,7 +476,7 @@ export interface Shell {
     snapshot(): Promise<ConfigSnapshot>
     get(key: string): Promise<string | number | boolean>
     enabled(key: string): Promise<boolean>
-    refresh(): Promise<ConfigSnapshot>
+    refresh(control?: CallOptions): Promise<ConfigSnapshot>
     on(event: 'change', listener: (snapshot: ConfigSnapshot) => void): Promise<Unsubscribe>
   }
   monitor: {
@@ -527,7 +529,7 @@ export interface Shell {
     }): Promise<AppPreferences>
     get(): Promise<AppPreferences>
     set(options: { theme?: AppPreferences['theme']; locale?: string }): Promise<AppPreferences>
-    t(name: string, params?: Record<string, string | number>): string
+    t(name: string, params?: Record<string, string | number> | null): string
     on(event: 'change', listener: (value: AppPreferences) => void): Promise<Unsubscribe>
   }
   appUpdate: {
@@ -687,8 +689,8 @@ export interface Shell {
     preventQuit: Action<{ reason: string | null }>
     openPrivacySettings: Action<{ pane: 'microphone' | 'screen' | 'systemAudio' | 'notifications' }>
   }
-  wechatAuth: { isAvailable: Query<unknown>; authorize: Action<Record<string, unknown>, unknown> }
-  wechatPay: { isAvailable: Query<unknown>; pay: Action<Record<string, unknown>, unknown> }
-  wechatShare: { isAvailable: Query<unknown>; shareMiniProgram: Action<Record<string, unknown>, unknown> }
+  wechatAuth: { isAvailable: Query<{ available: boolean }>; authorize: Action<Record<string, unknown>, unknown> }
+  wechatPay: { isAvailable: Query<{ available: boolean }>; pay: Action<Record<string, unknown>, unknown> }
+  wechatShare: { isAvailable: Query<{ available: boolean }>; shareMiniProgram: Action<Record<string, unknown>, unknown> }
 }
 export const shell: Shell

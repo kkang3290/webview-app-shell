@@ -1,16 +1,22 @@
 import { hasMethod, invoke, ShellError } from './bridge.js'
 import { onApp, networkStatus } from './events.js'
 import { onNetwork } from './connectivity.js'
-import { account, cancelled, identifier, invalid, subscribe } from './auth.js'
+import { account, activeOwner, cancelled, identifier, invalid, subscribe } from './auth.js'
 import { records, snapshot } from './account-store.js'
+
+const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype'])
 
 function copyPayload(payload) {
   try {
     return JSON.parse(JSON.stringify(payload, function (key, value) {
+      if (key && forbiddenKeys.has(key)) throw invalid()
       const original = this[key]
       if (original && typeof original === 'object' && !Array.isArray(original)) {
         const prototype = Object.getPrototypeOf(original)
         if ((prototype && Object.getPrototypeOf(prototype) !== null) || original !== value) throw invalid()
+        for (const ownKey of Object.keys(original)) {
+          if (forbiddenKeys.has(ownKey)) throw invalid()
+        }
       }
       if (['undefined', 'bigint', 'symbol', 'function'].includes(typeof value) ||
           (typeof value === 'number' && !Number.isFinite(value))) throw invalid()
@@ -99,19 +105,32 @@ async function drain(worker) {
 function flush(worker) {
   if (!worker) throw new ShellError('NOT_CONFIGURED', '请先调用 sync.start')
   if (!worker.running) {
+    worker.dirty = false
+    worker.reconnected = false
+    worker.resolved = false
     worker.running = drain(worker).finally(() => { worker.running = null })
   }
   return worker.running
 }
 
-function schedule(worker) {
+function schedule(worker, reason) {
   if (!worker?.auto || worker.controller.signal.aborted) return
   if (worker.running) {
+    worker.dirty = true
+    if (reason === 'reconnect') worker.reconnected = true
+    if (reason === 'resolve') worker.resolved = true
     const pending = worker.running
     if (worker.scheduled === pending) return
     worker.scheduled = pending
     pending.then(result => {
-      if (result.status === 'idle') schedule(worker)
+      if (!worker.dirty || worker.controller.signal.aborted) return
+      const status = result?.status
+      if (status === 'conflict' && !worker.resolved) return
+      if (status === 'offline' && !worker.reconnected) return
+      worker.dirty = false
+      worker.reconnected = false
+      worker.resolved = false
+      schedule(worker)
     }, () => {})
     return
   }
@@ -122,6 +141,9 @@ function schedule(worker) {
 
 async function stop(worker) {
   if (!worker) return
+  worker.dirty = false
+  worker.reconnected = false
+  worker.resolved = false
   worker.controller.abort()
   worker.owner.signal.removeEventListener('abort', worker.dispose)
   if (worker.owner.worker === worker) delete worker.owner.worker
@@ -133,25 +155,24 @@ export const sync = Object.freeze({
     if (typeof send !== 'function' || typeof auto !== 'boolean' || (pull !== undefined && typeof pull !== 'function')) throw invalid()
     const owner = await account()
     if (owner.worker) throw new ShellError('BUSY', '同步服务已启动')
-    const worker = { owner, send, pull, auto, stops: [], controller: new AbortController() }
-    worker.dispose = () => stop(worker)
+    const worker = { owner, send, pull, auto, stops: [], controller: new AbortController(), dirty: false, reconnected: false, resolved: false }
+    worker.dispose = () => { void stop(worker).catch(() => {}) }
     owner.worker = worker
     owner.signal.addEventListener('abort', worker.dispose, { once: true })
     try {
       active(worker)
       if (auto) {
-        const refresh = () => schedule(worker)
-        worker.stops.push(await onNetwork('reconnect', refresh))
+        worker.stops.push(await onNetwork('reconnect', () => schedule(worker, 'reconnect')))
         active(worker)
-        if (window.document?.addEventListener || hasMethod('ShellRuntime', 'addListener')) {
-          worker.stops.push(await onApp('resume', refresh))
+        if (globalThis.window?.document?.addEventListener || hasMethod('ShellRuntime', 'addListener')) {
+          worker.stops.push(await onApp('resume', () => schedule(worker, 'resume')))
           active(worker)
         }
-        schedule(worker)
+        schedule(worker, 'start')
       }
     } catch (error) { await stop(worker); throw error }
   },
-  async stop() { await stop((await account()).worker) },
+  async stop() { await stop(activeOwner()?.worker) },
   async list() { return records(await account(), 'sync') },
   async snapshot() { return snapshot(await account()) },
   async enqueue(input) {
@@ -163,7 +184,7 @@ export const sync = Object.freeze({
       if (rows.some(row => row.id === item.id)) throw new ShellError('ALREADY_EXISTS', '操作已入队')
       return [...rows, item]
     })
-    schedule(owner.worker)
+    schedule(owner.worker, 'enqueue')
     return item
   },
   async flush() { return flush((await account()).worker) },
@@ -176,7 +197,7 @@ export const sync = Object.freeze({
       rows[0].state = 'pending'
       return rows
     })
-    schedule(owner.worker)
+    schedule(owner.worker, 'resolve')
   },
   async on(event, listener) {
     const owner = await account()

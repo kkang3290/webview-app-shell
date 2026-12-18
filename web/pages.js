@@ -6,9 +6,10 @@ const invalid = () => new ShellError('INVALID_ARGUMENT', '请检查原生页面�
 const valid = (value, max) => typeof value === 'string' && value.trim() && value.length <= max
 
 function registry() {
-  if (!globalThis.window) throw new ShellError('UNSUPPORTED', '没有窗口')
-  if (!routes.has(window)) routes.set(window, new Map())
-  return routes.get(window)
+  const w = globalThis.window
+  if (!w) throw new ShellError('UNSUPPORTED', '没有窗口')
+  if (!routes.has(w)) routes.set(w, new Map())
+  return routes.get(w)
 }
 
 export function hasPages(supports) {
@@ -32,7 +33,7 @@ export function createPages(call, supports, declared) {
     async open(options) {
       const { name, params = {} } = options ?? {}
       const entries = registry()
-      const w = window
+      const w = globalThis.window
       if (active.has(w)) throw new ShellError('BUSY', '已有原生页面打开')
       active.add(w)
       try {

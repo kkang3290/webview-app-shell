@@ -40,7 +40,9 @@ async function sharePayload(options) {
   if (url) {
     let parsed
     try { parsed = new URL(url) } catch {}
-    requireValue(parsed && ['https:', 'http:'].includes(parsed.protocol), '分享链接须为 HTTP 或 HTTPS 地址')
+    requireValue(parsed && ['https:', 'http:'].includes(parsed.protocol) &&
+      !parsed.username && !parsed.password, '分享链接须为 HTTP 或 HTTPS 地址')
+    data.url = parsed.href
   }
   if (image !== undefined) {
     requireValue(image instanceof Blob && image.size && imageType.test(image.type), '请提供图片 Blob')
@@ -61,7 +63,10 @@ export function createKit(call) {
       requireValue(Array.isArray(choices) && choices.length > 0 && choices.length <= 6 &&
         Array.from(choices).every(label => valid(label, 40)), '需要 1 到 6 个选项')
       const labels = [...choices]
-      const result = await call('ShellDialogs.choose', { title, choices: labels, cancel }, control)
+      const payload = options?.message !== undefined
+        ? { title, message, choices: labels, cancel }
+        : { title, choices: labels, cancel }
+      const result = await call('ShellDialogs.choose', payload, control)
       const index = result?.index
       if (index !== null && (!Number.isInteger(index) || index < 0 || index >= labels.length)) {
         throw new ShellError('INVALID_RESULT', '无效的选项')
@@ -93,7 +98,11 @@ export function createKit(call) {
           !parsed.username && !parsed.password, '需要 HTTPS 下载地址')
         return call('ShellDownloads.enqueue', { url: parsed.href, name }, control)
       },
-      async list(_, control) { return (await call('ShellDownloads.list', {}, control)).tasks },
+      async list(_, control) {
+        const result = await call('ShellDownloads.list', {}, control)
+        if (!Array.isArray(result?.tasks)) throw new ShellError('INVALID_RESULT', '下载列表响应无效')
+        return result.tasks
+      },
     },
     browser: {
       async open(options, control) {
@@ -107,7 +116,15 @@ export function createKit(call) {
     },
     camera: { takePhoto: (_, control) => call('ShellCamera.takePhoto', {}, control).then(decodeImage) },
     photos: { pick: (_, control) => call('ShellPhotos.pick', {}, control).then(decodeImage) },
-    scanner: { scan: (_, control) => call('ShellScanner.scan', {}, control) },
+    scanner: {
+      async scan(_, control) {
+        const result = await call('ShellScanner.scan', {}, control)
+        if (!result || typeof result !== 'object' || typeof result.text !== 'string' || typeof result.format !== 'string') {
+          throw new ShellError('INVALID_RESULT', '扫码响应无效')
+        }
+        return result
+      },
+    },
     location: {
       async getCurrentPosition(options, control) {
         const { timeoutMs = 15000, enableHighAccuracy = false } = options ?? {}
@@ -117,14 +134,22 @@ export function createKit(call) {
       },
     },
     clipboard: {
-      async readText(_, control) { return (await call('ShellClipboard.readText', {}, control)).text },
+      async readText(_, control) {
+        const result = await call('ShellClipboard.readText', {}, control)
+        if (typeof result?.text !== 'string') throw new ShellError('INVALID_RESULT', '剪贴板响应无效')
+        return result.text
+      },
       async writeText(text, control) {
         requireValue(typeof text === 'string', '剪贴板只接受文本')
         await call('ShellClipboard.writeText', { text }, control)
       },
     },
     biometrics: {
-      isAvailable: (_, control) => call('ShellBiometrics.isAvailable', {}, control),
+      async isAvailable(_, control) {
+        const result = await call('ShellBiometrics.isAvailable', {}, control)
+        if (typeof result?.available !== 'boolean') throw new ShellError('INVALID_RESULT', '生物识别状态无效')
+        return result
+      },
       async authenticate(options, control) {
         const reason = options?.reason
         requireValue(typeof reason === 'string' && reason.trim().length && reason.length <= 128, '请提供 1 到 128 个字符的验证原因')

@@ -37,6 +37,7 @@ function watch(accept) {
 
 export async function onNetwork(event, callback) {
   if (event !== 'reconnect') return subscribeChanges(event, callback)
+  if (typeof callback !== 'function') throw new ShellError('INVALID_ARGUMENT', '无效的网络监听回调')
   let offline = false
   const watcher = watch(status => {
     if (status.connected === false) offline = true

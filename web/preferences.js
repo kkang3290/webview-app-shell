@@ -1,7 +1,8 @@
-import { storage, storageAvailable } from './storage.js'
+import { internalStorage, storageAvailable } from './storage.js'
 import { hasMethod, nativeCall, ShellError } from './bridge.js'
 
 const windows = new WeakMap()
+const configuring = new WeakMap()
 const key = 'appshell.preferences'
 const themes = ['system', 'dark', 'light']
 const invalid = () => new ShellError('INVALID_ARGUMENT', '请提供有效的主题和语言配置')
@@ -15,7 +16,8 @@ function current() {
 function match(state) {
   if (state.locale !== 'system') return state.locale
   const locales = Object.keys(state.messages)
-  for (const requested of window.navigator?.languages ?? [window.navigator?.language]) {
+  const nav = state.w?.navigator
+  for (const requested of nav?.languages ?? [nav?.language]) {
     if (!requested) continue
     const exact = locales.find(code => code.toLowerCase() === requested.toLowerCase())
     if (exact) return exact
@@ -26,13 +28,18 @@ function match(state) {
   return state.fallback
 }
 
-async function apply(state) {
+function computeSnapshot(state) {
   const { theme, locale, media } = state
   const resolvedTheme = theme === 'system' ? (media?.matches ? 'dark' : 'light') : theme
   const resolvedLocale = match(state)
-  const snapshot = Object.freeze({ theme, locale, resolvedTheme, resolvedLocale })
+  return Object.freeze({ theme, locale, resolvedTheme, resolvedLocale })
+}
+
+async function apply(state) {
+  const snapshot = computeSnapshot(state)
+  const { resolvedTheme, resolvedLocale } = snapshot
   state.value = snapshot
-  const root = window.document?.documentElement
+  const root = state.w?.document?.documentElement
   if (root) {
     root.dataset.theme = resolvedTheme
     root.style.colorScheme = resolvedTheme
@@ -45,7 +52,9 @@ async function apply(state) {
       color: state.colors[resolvedTheme], darkIcons: resolvedTheme === 'light',
     }, { timeoutMs: 2000 }).catch(() => {})
   }
-  for (const listener of state.listeners) listener(snapshot)
+  for (const listener of [...state.listeners]) {
+    try { Promise.resolve(listener(snapshot)).catch(() => {}) } catch {}
+  }
   return snapshot
 }
 
@@ -65,24 +74,34 @@ export const preferences = Object.freeze({
     }
     const palette = { light: '#ffffff', dark: '#111827', ...colors }
     if (Object.values(palette).some(color => !/^#[\da-f]{6}$/i.test(color))) throw invalid()
-    const w = window
-    const previous = windows.get(w)
-    await previous?.pending
-    const stored = storageAvailable() ? await storage.get(key).catch(() => previous?.value) : previous?.value
-    previous?.detach()
-    const media = w.matchMedia?.('(prefers-color-scheme: dark)')
-    const state = { messages, fallback, colors: palette, media, listeners: previous?.listeners ?? new Set(),
-      theme: themes.includes(stored?.theme) ? stored.theme : 'system',
-      locale: Object.hasOwn(messages, stored?.locale) ? stored.locale : 'system', pending: Promise.resolve() }
-    const refresh = () => serialize(state, () => apply(state))
-    media?.addEventListener?.('change', refresh)
-    w.addEventListener('languagechange', refresh)
-    state.detach = () => {
-      media?.removeEventListener?.('change', refresh)
-      w.removeEventListener('languagechange', refresh)
-    }
-    windows.set(w, state)
-    return refresh()
+    const w = globalThis.window
+    if (!w) throw new ShellError('UNSUPPORTED', '没有窗口')
+    const task = (configuring.get(w) ?? Promise.resolve()).then(async () => {
+      const previous = windows.get(w)
+      await previous?.pending
+      const stored = storageAvailable() ? await internalStorage.get(key).catch(() => previous?.value) : previous?.value
+      previous?.detach()
+      const media = w.matchMedia?.('(prefers-color-scheme: dark)')
+      const state = {
+        w, messages, fallback, colors: palette, media, listeners: previous?.listeners ?? new Set(),
+        theme: themes.includes(stored?.theme) ? stored.theme : 'system',
+        locale: Object.hasOwn(messages, stored?.locale) ? stored.locale : 'system',
+        pending: Promise.resolve(),
+      }
+      state.value = computeSnapshot(state)
+      const refresh = () => serialize(state, () => apply(state))
+      const onSystemChange = () => { void refresh().catch(() => {}) }
+      media?.addEventListener?.('change', onSystemChange)
+      w.addEventListener('languagechange', onSystemChange)
+      state.detach = () => {
+        media?.removeEventListener?.('change', onSystemChange)
+        w.removeEventListener('languagechange', onSystemChange)
+      }
+      windows.set(w, state)
+      return refresh()
+    })
+    configuring.set(w, task.catch(() => {}))
+    return task
   },
   async get() { return current().value },
   async set(options) {
@@ -92,19 +111,20 @@ export const preferences = Object.freeze({
       const { theme = state.theme, locale = state.locale } = options
       if (!themes.includes(theme) || typeof locale !== 'string' ||
           (locale !== 'system' && !Object.hasOwn(state.messages, locale))) throw invalid()
-      if (storageAvailable()) await storage.set(key, { theme, locale })
+      if (storageAvailable()) await internalStorage.set(key, { theme, locale })
       Object.assign(state, { theme, locale })
       return apply(state)
     })
   },
-  t(name, params = {}) {
+  t(name, params) {
     const { messages, fallback, value } = current()
     const lookup = code => Object.hasOwn(messages[code], name) ? messages[code][name] : undefined
     const text = lookup(value.resolvedLocale) ?? lookup(fallback) ?? String(name)
-    return text.replace(/\{(\w+)\}/g, (raw, field) => Object.hasOwn(params, field) ? String(params[field]) : raw)
+    const map = params && typeof params === 'object' ? params : {}
+    return text.replace(/\{(\w+)\}/g, (raw, field) => Object.hasOwn(map, field) ? String(map[field]) : raw)
   },
   async on(event, listener) {
-    if (event !== 'change') throw invalid()
+    if (event !== 'change' || typeof listener !== 'function') throw invalid()
     const { listeners } = current()
     listeners.add(listener)
     return async () => { listeners.delete(listener) }

@@ -17,7 +17,7 @@ function createTask({ id, intervalMs, onlineOnly = false, immediate = true, run 
     throw new ShellError('INVALID_ARGUMENT', '需要任务 ID、回调和至少一秒的执行间隔')
   }
   const stops = []
-  let active = globalThis.window.document?.visibilityState !== 'hidden'
+  let active = globalThis.window?.document?.visibilityState !== 'hidden'
   let online = !onlineOnly
   let started = false, cancelled = false, failed = false, revision = 0
   let timer, current, pending

@@ -2,7 +2,7 @@
 export { ShellError, shellPlatform, harmonyShellInfo } from './bridge.js'
 export { shell } from './runtime.js'
 export * from './recorder.js'
-import { plugins, harmonyShellInfo, nativeCall, requirePlugin, listenAll, hasMethod, ShellError } from './bridge.js'
+import { plugins, harmonyShellInfo, nativeCall, requirePlugin, listenAll, hasMethod, ShellError, asShellError } from './bridge.js'
 
 // ─── 权限 ──────────────────────────────────────────────────────
 
@@ -31,15 +31,23 @@ function requireWebRecording() {
 }
 
 /** 告知原生当前 Web 录音/收尾状态，以维护后台任务与录音中断通知；不会启动录音。 */
-export async function setWebRecordingState({ active, finishing }) {
+export async function setWebRecordingState({ active, finishing } = {}) {
   if (typeof active !== 'boolean' || typeof finishing !== 'boolean') {
-    throw Object.assign(new Error('active and finishing must be booleans'), { code: 'INVALID_ARGUMENT' })
+    throw new ShellError('INVALID_ARGUMENT', 'active and finishing must be booleans')
   }
-  await requireWebRecording().setState({ active, finishing })
+  try {
+    await requireWebRecording().setState({ active, finishing })
+  } catch (error) {
+    throw asShellError(error)
+  }
 }
 
 export async function onWebRecordingInterrupted(listener) {
-  return requireWebRecording().addListener('interrupted', listener)
+  try {
+    return await requireWebRecording().addListener('interrupted', listener)
+  } catch (error) {
+    throw asShellError(error)
+  }
 }
 
 // ─── 后台上传 ──────────────────────────────────────────────────
@@ -74,29 +82,60 @@ export function removeBackgroundUpload(id) {
 /** 等一个上传结束（成功 / 失败 / 取消）。事件可能在页面挂起时丢失，所以同时轮询记录。 */
 export async function waitForBackgroundUpload(id, { pollMs = 2000 } = {}) {
   const plugin = requirePlugin('BackgroundUpload', 'get')
+  if (!Number.isFinite(pollMs) || pollMs < 100 || pollMs > 2147483647) {
+    throw new ShellError('INVALID_ARGUMENT', 'pollMs 必须为不小于 100 的有效毫秒数')
+  }
   return new Promise((resolve, reject) => {
     let done = false
     let handle
-    const finish = record => {
-      if (done || !TERMINAL.has(record.state)) return
-      done = true
-      clearInterval(timer)
-      void handle?.remove()
-      resolve(record)
+    let timer
+    const cleanup = () => {
+      clearTimeout(timer)
+      if (handle) {
+        const current = handle
+        handle = null
+        void Promise.resolve(current.remove?.()).catch(() => {})
+      }
     }
-    const poll = () => plugin.get({ id }).then(finish, error => {
+    const fail = error => {
       if (done) return
       done = true
-      clearInterval(timer)
-      void handle?.remove()
-      reject(error)
-    })
-    const timer = setInterval(poll, pollMs)
-    if (plugin.addListener) {
-      void plugin.addListener('state', record => { if (record.id === id) finish(record) })
-        .then(h => { handle = h; if (done) void h.remove() }).catch(() => {}) // 订阅失败仍可轮询
+      cleanup()
+      reject(asShellError(error))
     }
-    void poll()
+    const finish = record => {
+      if (done || !record || !TERMINAL.has(record.state)) return false
+      done = true
+      cleanup()
+      resolve(record)
+      return true
+    }
+    const scheduleNext = () => {
+      if (!done) timer = setTimeout(poll, pollMs)
+    }
+    const poll = () => {
+      if (done) return
+      nativeCall('BackgroundUpload', 'get', { id })
+        .then(record => {
+          if (!record || typeof record !== 'object' || typeof record.state !== 'string') {
+            fail(new ShellError('INVALID_RESULT', '上传记录格式无效'))
+            return
+          }
+          if (!finish(record)) scheduleNext()
+        })
+        .catch(fail)
+    }
+    if (typeof plugin.addListener === 'function') {
+      void Promise.resolve(plugin.addListener('state', record => {
+        if (record?.id === id) finish(record)
+      }))
+        .then(h => {
+          if (done) void Promise.resolve(h?.remove?.()).catch(() => {})
+          else handle = h
+        })
+        .catch(() => {}) // 订阅失败仍可轮询
+    }
+    poll()
   })
 }
 
@@ -167,9 +206,9 @@ export function screenCaptureState() {
 /** 订阅状态变化（requesting / sharing / stopped / failed / denied），返回取消订阅函数。手机端。 */
 export async function onScreenCaptureState(callback) {
   const plugin = plugins().ScreenCapture
-  if (typeof plugin?.addListener !== 'function') return () => {}
+  if (typeof plugin?.addListener !== 'function') return async () => {}
   const handle = await plugin.addListener('state', event => callback(event.state))
-  return () => void handle.remove()
+  return async () => { await Promise.resolve(handle?.remove?.()).catch(() => {}) }
 }
 
 /** 桌面：列出可共享的屏幕 / 窗口。 */
@@ -185,7 +224,9 @@ export function snapshotScreenSource(sourceId, { maxWidth, quality } = {}) {
 /** 桌面：选定来源后立刻 getDisplayMedia（30 秒内有效、只用一次）。返回只含画面的 MediaStream。 */
 export async function captureScreenSource(sourceId, constraints = { video: true }) {
   await nativeCall('ScreenCapture', 'select', { sourceId })
-  return navigator.mediaDevices.getDisplayMedia({ ...constraints, audio: false })
+  const nav = globalThis.window?.navigator ?? globalThis.navigator
+  if (!nav?.mediaDevices?.getDisplayMedia) throw new ShellError('UNSUPPORTED', '当前环境不支持屏幕采集')
+  return nav.mediaDevices.getDisplayMedia({ ...constraints, audio: false })
 }
 
 export function onBackgroundUpload({ onProgress, onState }) {

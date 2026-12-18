@@ -53,12 +53,16 @@ export const inbox = Object.freeze({
       })
     }
     const remove = await listenAll('Push', { received: forward(false), message: forward(false), opened: forward(true) })
+    let stopped = false
+    const onAbort = () => { void stop().catch(() => {}) }
     const stop = async () => {
-      owner.signal.removeEventListener('abort', stop)
+      if (stopped) return
+      stopped = true
+      owner.signal.removeEventListener('abort', onAbort)
       await remove()
     }
     if (owner.signal.aborted) await stop()
-    else owner.signal.addEventListener('abort', stop, { once: true })
+    else owner.signal.addEventListener('abort', onAbort, { once: true })
     return stop
   },
   async on(event, listener) { return subscribe((await account()).inbox, event, listener) },

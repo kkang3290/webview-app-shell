@@ -7,7 +7,9 @@ function check(signal) {
 }
 
 async function receive(url, signal, progress, limit) {
-  const response = await window.fetch(url, { signal, credentials: 'omit', redirect: 'error' })
+  const w = globalThis.window
+  if (!w?.fetch) throw new ShellError('UNSUPPORTED', '当前页面无法发起下载')
+  const response = await w.fetch(url, { signal, credentials: 'omit', redirect: 'error' })
   const reader = response.body?.getReader()
   let done = false
   try {
@@ -26,7 +28,9 @@ async function receive(url, signal, progress, limit) {
       received += part.value.byteLength
       if (received > limit) throw new ShellError('TOO_LARGE', '下载超过 10 MiB')
       chunks.push(part.value)
-      progress?.({ received, total })
+      if (progress) {
+        try { progress({ received, total }) } catch (error) { console.error('[appshell] download progress', error) }
+      }
     }
     if (total !== null && received !== total) throw new ShellError('INCOMPLETE', '文件长度与响应不符')
     return new Blob(chunks)
@@ -46,7 +50,7 @@ export async function download({ url, onProgress }, control, limit, encode) {
   }
   const task = new AbortController()
   const { signal } = task
-  const options = { timeoutMs: 60000, ...control }
+  const options = { ...control, timeoutMs: control?.timeoutMs ?? 60000 }
   try {
     return await invoke(async () => {
       for (let attempt = 0; ; attempt++) {
@@ -76,7 +80,7 @@ export async function download({ url, onProgress }, control, limit, encode) {
           continue
         } finally {
           signal.removeEventListener('abort', abort)
-          await stop?.()
+          await stop?.().catch(() => {})
         }
         check(signal)
         return { data: await encode(blob), size: blob.size }

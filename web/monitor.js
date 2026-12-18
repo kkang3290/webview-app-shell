@@ -1,5 +1,5 @@
 import { hasMethod, nativeCall, ShellError } from './bridge.js'
-import { storage, storageAvailable } from './storage.js'
+import { internalStorage, storageAvailable } from './storage.js'
 
 const states = new WeakMap()
 const kinds = new Set(['js_error', 'rejection', 'dom_ready', 'load', 'first_contentful_paint',
@@ -21,7 +21,7 @@ async function state() {
   if (!value) throw new ShellError('NOT_CONFIGURED', '请先调用 shell.ready')
   value.loaded ??= (async () => {
     if (!storageAvailable()) return
-    const rows = await storage.get(value.key).catch(() => null)
+    const rows = await internalStorage.get(value.key).catch(() => null)
     if (Array.isArray(rows)) value.events = rows.slice(-64)
       .filter(row => kinds.has(row?.event) && Number.isSafeInteger(row.at) && Number.isSafeInteger(row.durationMs))
       .map(({ event, at, durationMs }) => ({ event, at, durationMs }))
@@ -35,10 +35,11 @@ function save(s) {
   s.scheduled = true
   s.writes = s.writes.catch(() => {}).then(async () => {
     s.scheduled = false
-    if (s.events.length) await storage.set(s.key, s.events.slice())
-    else await storage.remove(s.key)
+    try {
+      if (s.events.length) await internalStorage.set(s.key, s.events.slice())
+      else await internalStorage.remove(s.key)
+    } catch { /* 存储写入失败不影响监控状态与上报 */ }
   })
-  s.writes.catch(() => {})
 }
 
 function record(s, event, durationMs = 0) {
@@ -74,9 +75,9 @@ function summarize(events, native) {
 
 export const monitor = Object.freeze({
   async start() {
-    const w = window
+    const w = globalThis.window
     const s = await state()
-    if (s.detach) return
+    if (states.get(w) !== s || s.detach) return
     const stops = []
     s.detach = () => {
       s.detach = null
@@ -114,7 +115,7 @@ export const monitor = Object.freeze({
   async stop() {
     const s = await state()
     s.detach?.()
-    await s.writes
+    await s.writes.catch(() => {})
   },
   async getReport() {
     const s = await state()
@@ -130,6 +131,6 @@ export const monitor = Object.freeze({
     const s = await state()
     s.events = []
     save(s)
-    await s.writes
+    await s.writes.catch(() => {})
   },
 })

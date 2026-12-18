@@ -105,23 +105,40 @@ export function createPayments({ scanner, dialogs }, wechatPay) {
         checkExpiry(order)
         const digits = String(order.amountMinor).padStart(3, '0')
         const amount = digits.slice(0, -2) + '.' + digits.slice(-2)
+        const started = Date.now()
+        const task = new AbortController()
+        const abort = () => task.abort()
+        if (control?.signal?.aborted) task.abort()
+        else control?.signal?.addEventListener('abort', abort, { once: true })
+        const remainingControl = () => {
+          if (!control?.timeoutMs) return { ...control, signal: task.signal }
+          const remaining = control.timeoutMs - (Date.now() - started)
+          if (remaining <= 0) throw new ShellError('TIMEOUT', '调用超时')
+          return { ...control, signal: task.signal, timeoutMs: remaining }
+        }
         // 取消或超时只允许发生在调起支付之前。迟到的确认或预下单响应不能触发支付。
-        const launch = await invoke(async () => {
-          if (wechat && !(await wechatPay.isAvailable(undefined, control))?.available) {
-            throw new ShellError('UNAVAILABLE', '微信支付不可用')
-          }
-          const english = globalThis.window?.document?.documentElement?.lang?.startsWith('en')
-          const title = english ? 'Confirm payment' : '确认支付'
-          const { confirmed } = await dialogs.confirm({
-            title, message: order.merchant + '\nCNY ' + amount + '\n' + order.id, ok: title,
-            cancel: english ? 'Cancel' : '取消',
+        let launch
+        try {
+          launch = await invoke(async () => {
+            if (wechat && !(await wechatPay.isAvailable(undefined, remainingControl()))?.available) {
+              throw new ShellError('UNAVAILABLE', '微信支付不可用')
+            }
+            const english = globalThis.window?.document?.documentElement?.lang?.startsWith('en')
+            const title = english ? 'Confirm payment' : '确认支付'
+            const { confirmed } = await dialogs.confirm({
+              title, message: order.merchant + '\nCNY ' + amount + '\n' + order.id, ok: title,
+              cancel: english ? 'Cancel' : '取消',
+            }, remainingControl())
+            if (!confirmed) return null
+            checkExpiry(order)
+            if (!wechat) return () => adapter.authorize({ order })
+            const request = wechatRequest(order, await adapter.prepay({ id: order.id, signal: task.signal }))
+            return () => wechatPay.pay(request)
           }, control)
-          if (!confirmed) return null
-          checkExpiry(order)
-          if (!wechat) return () => adapter.authorize({ order })
-          const request = wechatRequest(order, await adapter.prepay({ id: order.id }))
-          return () => wechatPay.pay(request)
-        }, control)
+        } finally {
+          task.abort()
+          control?.signal?.removeEventListener('abort', abort)
+        }
         if (!launch) return { ...identity(order), status: 'cancelled' }
         state.order = null
         checkExpiry(order)

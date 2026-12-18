@@ -50,9 +50,17 @@ export function createFiles(call, supports) {
       const name = options?.name
       validateFileName(name)
       if (!supports('files.download')) throw new ShellError('UNSUPPORTED', '缺少下载支持')
+      const started = Date.now()
       const { data, size } = await download(options, control, fileLimit, blobToBase64)
-      const { path } = await call('LocalFiles.save', { name, data })
-      return { path, size }
+      let saveControl = control
+      if (control?.timeoutMs) {
+        const remaining = control.timeoutMs - (Date.now() - started)
+        if (remaining <= 0) throw new ShellError('TIMEOUT', '下载保存超时')
+        saveControl = { ...control, timeoutMs: remaining }
+      }
+      const result = await call('LocalFiles.save', { name, data }, saveControl)
+      if (typeof result?.path !== 'string') throw new ShellError('INVALID_RESULT', '文件保存响应无效')
+      return { path: result.path, size }
     },
     async preview(name, control) {
       validateFileName(name)
@@ -71,10 +79,21 @@ export function createFiles(call, supports) {
     },
     async read(name) {
       validateFileName(name)
-      const { data } = await call('LocalFiles.read', { name })
-      return new Blob([Uint8Array.from(atob(data), c => c.charCodeAt(0))])
+      const result = await call('LocalFiles.read', { name })
+      const data = result?.data
+      if (typeof data !== 'string') throw new ShellError('INVALID_RESULT', '文件读取响应无效')
+      let binary
+      try { binary = atob(data) }
+      catch (error) { throw new ShellError('INVALID_RESULT', '文件内容解码失败', error) }
+      const bytes = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+      return new Blob([bytes])
     },
-    async list() { return (await call('LocalFiles.list')).names.sort() },
+    async list() {
+      const result = await call('LocalFiles.list')
+      if (!Array.isArray(result?.names)) throw new ShellError('INVALID_RESULT', '文件列表响应无效')
+      return [...result.names].sort()
+    },
     async remove(name) { validateFileName(name); await call('LocalFiles.remove', { name }) },
   }
 }

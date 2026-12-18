@@ -1,5 +1,5 @@
 import { ShellError } from './bridge.js'
-import { storage, storageAvailable } from './storage.js'
+import { internalStorage, storageAvailable } from './storage.js'
 import { httpsUrl } from './config-schema.js'
 
 const block = 2 * 1024 * 1024
@@ -33,6 +33,16 @@ function context() {
 function keyFor({ prefix }, id) {
   if (!validId(id)) throw invalid()
   return prefix + id
+}
+
+function validRecord(record, expectedId) {
+  return Boolean(
+    record && typeof record === 'object' &&
+    record.id === expectedId &&
+    typeof record.hash === 'string' &&
+    Number.isSafeInteger(record.size) && record.size > 0 &&
+    Number.isSafeInteger(record.offset) && record.offset >= 0 && record.offset <= record.size
+  )
 }
 
 function snapshot(record, running) {
@@ -77,17 +87,21 @@ async function exchange(w, url, file, signal, start) {
     check(signal)
     throw new ShellError('NETWORK_ERROR', '上传连接中断')
   }
-  check(signal)
-  if (response.status === 409) throw mismatch()
-  if (!response.ok) throw new ShellError('HTTP_ERROR', '上传服务返回 HTTP ' + response.status)
-  const value = response.headers.get('Upload-Offset')
-  const next = Number(value)
-  if (response.headers.get('Tus-Resumable') !== '1.0.0' || !/^\d+$/.test(value) ||
-      !Number.isSafeInteger(next) || next > file.size) throw mismatch()
-  if (head) {
-    if (![200, 204].includes(response.status) || response.headers.get('Upload-Length') !== String(file.size)) throw mismatch()
-  } else if (response.status !== 204 || next !== start + body.size) throw mismatch()
-  return next
+  try {
+    check(signal)
+    if (response.status === 409) throw mismatch()
+    if (!response.ok) throw new ShellError('HTTP_ERROR', '上传服务返回 HTTP ' + response.status)
+    const value = response.headers.get('Upload-Offset')
+    const next = Number(value)
+    if (response.headers.get('Tus-Resumable') !== '1.0.0' || !/^\d+$/.test(value) ||
+        !Number.isSafeInteger(next) || next > file.size) throw mismatch()
+    if (head) {
+      if (![200, 204].includes(response.status) || response.headers.get('Upload-Length') !== String(file.size)) throw mismatch()
+    } else if (response.status !== 204 || next !== start + body.size) throw mismatch()
+    return next
+  } finally {
+    response.body?.cancel().catch(() => {})
+  }
 }
 
 async function transfer(options, { signal, timeoutMs = 0 } = {}, resume = false) {
@@ -110,7 +124,7 @@ async function transfer(options, { signal, timeoutMs = 0 } = {}, resume = false)
     signal?.addEventListener('abort', stop, { once: true })
     if (timeoutMs) timer = setTimeout(() => controller.abort(new ShellError('TIMEOUT', '上传超时')), timeoutMs)
     check(abort)
-    const previous = await storage.get(key)
+    const previous = await internalStorage.get(key)
     if (resume && !previous) throw new ShellError('NOT_FOUND', '没有上传记录')
     const hash = await fingerprint(ctx.w.crypto, url, file, abort)
     if (previous && (previous.id !== id || previous.hash !== hash || previous.size !== file.size)) throw mismatch()
@@ -119,7 +133,7 @@ async function transfer(options, { signal, timeoutMs = 0 } = {}, resume = false)
     // 没有本机记录时，不能验证远端已有数据属于当前文件。
     if (!previous && record.offset !== 0) throw mismatch()
     while (true) {
-      await storage.set(key, record)
+      await internalStorage.set(key, record)
       const progress = snapshot(record, true)
       if (onProgress) {
         try { onProgress(progress) } catch {}
@@ -138,8 +152,10 @@ async function transfer(options, { signal, timeoutMs = 0 } = {}, resume = false)
 async function get(options) {
   const ctx = context()
   const key = keyFor(ctx, options?.id)
-  const record = await storage.get(key)
-  return record ? snapshot(record, ctx.jobs.has(key)) : null
+  const record = await internalStorage.get(key)
+  if (record == null) return null
+  if (!validRecord(record, options.id)) throw new ShellError('INVALID_RESULT', '上传记录格式无效')
+  return snapshot(record, ctx.jobs.has(key))
 }
 
 export const uploads = Object.freeze({
@@ -154,14 +170,24 @@ export const uploads = Object.freeze({
   },
   get,
   async list() {
-    const { prefix } = context()
-    const keys = (await storage.keys()).filter(key => key.startsWith(prefix))
-    return (await Promise.all(keys.map(key => get({ id: key.slice(prefix.length) })))).filter(Boolean)
+    const ctx = context()
+    const keys = (await internalStorage.keys()).filter(key => key.startsWith(ctx.prefix))
+    const records = await Promise.all(keys.map(async key => {
+      const id = key.slice(ctx.prefix.length)
+      if (!validId(id)) return null
+      try {
+        const record = await internalStorage.get(key)
+        return validRecord(record, id) ? snapshot(record, ctx.jobs.has(key)) : null
+      } catch {
+        return null
+      }
+    }))
+    return records.filter(Boolean)
   },
   async remove(options) {
     const ctx = context()
     const key = keyFor(ctx, options?.id)
     if (ctx.jobs.has(key)) throw busy()
-    await storage.remove(key)
+    await internalStorage.remove(key)
   },
 })

@@ -1,9 +1,9 @@
 // Self-contained document-start script. The Harmony generator embeds this string in BridgeScript.ets.
 function installHarmonyBridge() {
-  const w = window
-  if (w.top !== w.self || w.appshell || typeof w.appshellNative?.getInfo !== 'function' ||
-      typeof w.appshellNative?.postMessage !== 'function') return
-  const host = w.appshellNative
+  const w = globalThis.window
+  const host = w?.appshellNative
+  if (!w || w.top !== w.self || w.appshell || typeof host?.getInfo !== 'function' ||
+      typeof host?.postMessage !== 'function') return
   const fail = (code, message) => Object.assign(new Error(message), { code })
   const readInfo = () => {
     const info = JSON.parse(host.getInfo())
@@ -15,13 +15,23 @@ function installHarmonyBridge() {
         !info.plugins.includes('App') || info.plugins.some(name => !['App', 'Permissions', 'WebRecording'].includes(name))) {
       throw fail('UNTRUSTED_ORIGIN', 'Invalid Harmony host identity')
     }
-    return Object.freeze({ ...info, plugins: Object.freeze([...info.plugins]) })
+    const frozen = { ...info, plugins: Object.freeze([...info.plugins]) }
+    if (Array.isArray(info.permissions)) frozen.permissions = Object.freeze([...info.permissions])
+    return Object.freeze(frozen)
   }
   let info
   try { info = readInfo() } catch { return }
   let closed = false
   let sequence = 0
-  const prefix = `hs-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  let nonce
+  try {
+    const bytes = new Uint8Array(12)
+    w.crypto.getRandomValues(bytes)
+    nonce = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+  } catch {
+    nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  }
+  const prefix = `hs-${nonce}`
   const pending = new Map()
   const listeners = new Set()
   const current = () => !closed && w.top === w.self && w.location.origin === info.siteOrigin
@@ -66,8 +76,14 @@ function installHarmonyBridge() {
   const close = () => {
     if (closed) return
     // Best effort release. Native navigation/lifecycle invalidation is the authoritative cleanup.
-    try { host.postMessage(JSON.stringify({ id: `${prefix}-${++sequence}`, plugin: 'WebRecording',
-      method: 'setState', options: { active: false, finishing: false } })) } catch { /* Host is already gone. */ }
+    if (info.plugins.includes('WebRecording')) {
+      try {
+        host.postMessage(JSON.stringify({
+          id: `${prefix}-${++sequence}`, plugin: 'WebRecording',
+          method: 'setState', options: { active: false, finishing: false },
+        }))
+      } catch { /* Host is already gone. */ }
+    }
     closed = true
     for (const id of pending.keys()) finish(id, fail('PAGE_CLOSED', 'Harmony document was closed'))
     listeners.clear()
@@ -82,7 +98,7 @@ function installHarmonyBridge() {
     App: Object.freeze({
       getInfoSync: () => {
         if (!current()) throw fail('PAGE_CLOSED', 'Harmony document is no longer active')
-        return readInfo()
+        return info
       },
       getInfo: () => request('App', 'getInfo'),
     }),

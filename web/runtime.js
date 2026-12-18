@@ -32,8 +32,23 @@ async function getInfo() {
   if (host?.bridgeVersion != null && host.bridgeVersion !== 1) {
     throw new ShellError('INCOMPATIBLE_BRIDGE', '不支持的原生桥版本')
   }
-  const plugins = (host?.plugins ?? []).filter(item => typeof item?.name === 'string' && Array.isArray(item.methods))
-    .map(({ name, version, methods }) => Object.freeze({ name, version, methods: Object.freeze([...methods]) }))
+  const harmonyMethods = {
+    App: ['getInfo', 'getInfoSync'],
+    Permissions: ['check', 'request', 'openSettings'],
+    WebRecording: ['setState', 'addListener'],
+  }
+  const registry = w?.appshell?.plugins
+  const plugins = Array.from(host?.plugins ?? []).flatMap(item => {
+    if (typeof item === 'string' && item) {
+      const impl = registry && Object.hasOwn(registry, item) ? registry[item] : null
+      const methods = impl ? Object.keys(impl).filter(k => typeof impl[k] === 'function') : (harmonyMethods[item] ?? [])
+      return [Object.freeze({ name: item, version: String(host?.protocolVersion ?? 1), methods: Object.freeze(methods) })]
+    }
+    if (typeof item?.name === 'string' && Array.isArray(item.methods)) {
+      return [Object.freeze({ name: item.name, version: item.version, methods: Object.freeze([...item.methods]) })]
+    }
+    return []
+  })
   if (w) descriptions.set(w, new Map(plugins.map(plugin => [plugin.name, plugin])))
   configureNavigation(w, host?.navigation)
   bindAccount(w, host?.environment ?? null)
@@ -41,15 +56,19 @@ async function getInfo() {
   bindPermissions(w, host?.permissions)
   bindSecureStorage(w, host?.environment)
   bindMonitor(w, host)
-  const target = host ? { ...host, platform } : null
+  const appId = host?.appId ?? host?.id ?? null
+  const version = host?.version ?? host?.appVersion ?? null
+  const target = host ? { ...host, platform, appId, version } : null
   bindAppUpdate(w, target)
   bindRemoteConfig(w, target)
-  return {
+  const info = {
     platform, bridgeVersion: host?.bridgeVersion ?? host?.protocolVersion ?? 0,
-    appId: host?.appId ?? host?.id ?? null, name: host?.name ?? host?.appName ?? null,
-    version: host?.version ?? host?.appVersion ?? null, build: host?.build ?? null,
-    environment: host?.environment ?? null, capabilities: host?.capabilities ?? [], plugins: Object.freeze(plugins),
+    appId, name: host?.name ?? host?.appName ?? null,
+    version, build: host?.build ?? null,
+    environment: host?.environment ?? null, capabilities: Object.freeze([...(host?.capabilities ?? [])]), plugins: Object.freeze(plugins),
   }
+  if (Array.isArray(host?.permissions)) info.permissions = Object.freeze([...host.permissions])
+  return info
 }
 
 async function deviceInfo() {
@@ -119,12 +138,12 @@ const local = {
   ...kit, payments: createPayments(kit, api.wechatPay), uploads, tasks,
   appUpdate, preferences, auth, inbox, sync, http, monitor, remoteConfig,
   diagnostics,
-  app: { getInfo, on: onApp },
-  device: { getInfo: deviceInfo },
+  app: Object.freeze({ getInfo, on: onApp }),
+  device: Object.freeze({ getInfo: deviceInfo }),
   navigation,
-  network: { getStatus: networkStatus, on: onNetwork, waitUntilOnline },
+  network: Object.freeze({ getStatus: networkStatus, on: onNetwork, waitUntilOnline }),
   storage,
-  files: createFiles(call, supports),
+  files: Object.freeze(createFiles(call, supports)),
 }
 
 function supports(path) {
@@ -195,6 +214,7 @@ async function call(path, data, control) {
   }
   if (method === 'on') throw new ShellError('INVALID_ARGUMENT', '事件请使用 shell.on 订阅')
   if (group === 'appUpdate' || group === 'navigation' || controlled.has(path)) return local[group][method](data, control)
+  if (path === 'remoteConfig.refresh') return remoteConfig.refresh(control)
   if (group === 'remoteConfig') return invoke(() => remoteConfig[method](data?.key), control)
   if (path === 'preferences.t') return preferences.t(data?.name, data?.params)
   if (path === 'files.preview') return local.files.preview(data?.name, control)

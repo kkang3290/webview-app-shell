@@ -26,9 +26,13 @@ export function nativeRecorderAvailable() {
  * @param {(chunk: {seq: number, sampleRate: number, level: number, pcm: Int16Array}) => void | Promise<void>} options.onChunk
  * @param {(state: {state: string, reason: string}) => void} [options.onState]
  */
-export async function startNativeRecording({ sampleRate, chunkMs, label = '', inputId, onChunk, onState }) {
+export async function startNativeRecording({ sampleRate, chunkMs, label = '', inputId, onChunk, onState } = {}) {
   if (!nativeRecorderAvailable()) throw new ShellError('UNSUPPORTED', 'NativeRecorder 不可用')
   if (typeof onChunk !== 'function') throw new ShellError('INVALID_ARGUMENT', 'onChunk 必填')
+  if (onState !== undefined && typeof onState !== 'function') throw new ShellError('INVALID_ARGUMENT', 'onState 必须为函数')
+  const notifyState = state => {
+    try { onState?.(state) } catch (error) { console.error('[appshell] 原生录音状态回调失败', error) }
+  }
   let sessionId = null
   let delivered = 0
   let acked = 0
@@ -80,7 +84,7 @@ export async function startNativeRecording({ sampleRate, chunkMs, label = '', in
     },
     state: onState && (state => {
       if (!sessionId) earlyStates.push(state)
-      else if (!state.sessionId || state.sessionId === sessionId) onState(state)
+      else if (!state.sessionId || state.sessionId === sessionId) notifyState(state)
     }),
   })
   const doc = globalThis.window?.document
@@ -102,7 +106,7 @@ export async function startNativeRecording({ sampleRate, chunkMs, label = '', in
   }
   sessionId = started.sessionId
   for (const chunk of early.splice(0)) if (chunk.sessionId === sessionId) void onEvent(chunk)
-  for (const state of earlyStates.splice(0)) if (!state.sessionId || state.sessionId === sessionId) onState?.(state)
+  for (const state of earlyStates.splice(0)) if (!state.sessionId || state.sessionId === sessionId) notifyState(state)
 
   return {
     sessionId,
@@ -113,8 +117,8 @@ export async function startNativeRecording({ sampleRate, chunkMs, label = '', in
     setInput: inputId => nativeCall('NativeRecorder', 'setInput', { inputId }),
     /** 停止并补齐全部段，返回 { sessionId, filePath, durationMs, lastSeq, interruptions }。 */
     async stop() {
-      const summary = await nativeCall('NativeRecorder', 'stop')
       try {
+        const summary = await nativeCall('NativeRecorder', 'stop')
         await serial(drain)
         await tail
         if (delivered !== summary.lastSeq) {
@@ -137,15 +141,28 @@ export async function listNativeRecordings() {
 
 /** 读出一个已停止会话里尚未 ack 的段（恢复用），按序回调后 ack。 */
 export async function recoverNativeRecording(sessionId, onChunk) {
+  if (typeof onChunk !== 'function') throw new ShellError('INVALID_ARGUMENT', 'onChunk 必填')
   let after = 0
-  for (;;) {
-    const page = await nativeCall('NativeRecorder', 'readChunks', { sessionId, afterSeq: after, limit: 30 })
-    for (const chunk of page.chunks) {
-      await onChunk({ seq: chunk.seq, sampleRate: chunk.sampleRate, level: chunk.level, pcm: decodePcm(chunk.data) })
-      after = chunk.seq
+  let acked = 0
+  try {
+    for (;;) {
+      const page = await nativeCall('NativeRecorder', 'readChunks', { sessionId, afterSeq: after, limit: 30 })
+      const chunks = Array.isArray(page?.chunks) ? page.chunks : []
+      for (const chunk of chunks) {
+        if (chunk.seq <= after) continue
+        await onChunk({ seq: chunk.seq, sampleRate: chunk.sampleRate, level: chunk.level, pcm: decodePcm(chunk.data) })
+        after = chunk.seq
+      }
+      if (after > acked) {
+        await nativeCall('NativeRecorder', 'ack', { sessionId, uptoSeq: after })
+        acked = after
+      }
+      if (!page?.hasMore || chunks.length === 0) return after
     }
-    if (after > 0) await nativeCall('NativeRecorder', 'ack', { sessionId, uptoSeq: after })
-    if (!page.hasMore || page.chunks.length === 0) return after
+  } finally {
+    if (after > acked) {
+      await nativeCall('NativeRecorder', 'ack', { sessionId, uptoSeq: after }).catch(() => {})
+    }
   }
 }
 

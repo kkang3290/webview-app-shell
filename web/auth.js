@@ -71,6 +71,10 @@ function authenticate(s, operation, options) {
     if ((operation === 'refresh' && user.id !== value.id) || (operation !== 'restore' && expired(value))) {
       throw new ShellError('INVALID_RESULT', '身份服务返回的用户不匹配或已过期')
     }
+    if (operation === 'restore' && expired(value) && !s.provider.refresh) {
+      revoke(s)
+      return null
+    }
     s.owner ??= { state: s, signal, inbox: new Set(), sync: new Set(), snapshot: new Set() }
     s.owner.user = value
     const visible = expired(value) ? null : value
@@ -98,8 +102,14 @@ export const auth = Object.freeze({
     return authenticate(s, 'signIn', options)
   },
   async current() {
-    const user = state().owner?.user
-    return user && !expired(user) ? user : null
+    const s = state()
+    const user = s.owner?.user
+    if (!user) return null
+    if (expired(user)) {
+      if (!s.provider.refresh && !s.pending) revoke(s)
+      return null
+    }
+    return user
   },
   async refresh() {
     const s = state()
@@ -124,6 +134,10 @@ export const auth = Object.freeze({
   },
   async on(event, listener) { return subscribe(state().listeners, event, listener) },
 })
+
+export function activeOwner() {
+  return windows.get(globalThis.window)?.owner ?? null
+}
 
 export async function account() {
   const s = state()

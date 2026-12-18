@@ -45,7 +45,9 @@ export async function requestJson(url, { method = 'GET', headers, body, retries 
   if (!w?.fetch) throw new ShellError('UNSUPPORTED', '当前页面无法发起请求')
   const controller = new AbortController()
   const { signal } = controller
-  const started = performance.now()
+  const clock = w?.performance ?? globalThis.performance
+  const now = () => clock?.now ? clock.now() : Date.now()
+  const started = now()
   let ok = false
   try {
     const result = await invoke(async () => {
@@ -62,40 +64,42 @@ export async function requestJson(url, { method = 'GET', headers, body, retries 
           }
           return { status: response.status, data: await readJson(response, limit) }
         } catch (cause) {
-          const error = cause instanceof ShellError ? cause : new ShellError('NETWORK_ERROR', '网络请求失败')
+          const error = cause instanceof ShellError ? cause : new ShellError('NETWORK_ERROR', '网络请求失败', cause)
           const temporary = error.code === 'NETWORK_ERROR' || [408, 502, 503, 504].includes(error.status)
           if (method !== 'GET' || !temporary || signal.aborted || attempt >= retries) throw error
           await pause(200 * 2 ** attempt, signal)
         }
       }
-    }, { timeoutMs: 15000, ...control })
+    }, { ...control, timeoutMs: control?.timeoutMs ?? 15000 })
     ok = true
     return result
   } finally {
     controller.abort()
-    measureRequest(w, ok, performance.now() - started)
+    measureRequest(w, ok, now() - started)
   }
 }
 
 export const http = Object.freeze({
   async configure(options) {
+    const w = globalThis.window
+    if (!w) throw new ShellError('UNSUPPORTED', '没有窗口')
     const url = httpsUrl(options?.baseUrl)
     if (!url || url.search || url.href.includes('?')) throw invalid()
     if (!url.pathname.endsWith('/')) url.pathname += '/'
-    hosts.set(window, url)
+    hosts.set(w, url)
   },
   async request(options, control) {
     const base = hosts.get(globalThis.window)
     if (!base) throw new ShellError('NOT_CONFIGURED', '请先调用 http.configure')
     const { path, method = 'GET', query = {}, headers = {}, retries = 0, body } = options ?? {}
-    if (typeof path !== 'string' || !path || path.startsWith('/') || /[\\?#:\s]|%(?:2f|5c|25)/i.test(path) ||
+    if (typeof path !== 'string' || !path || path.startsWith('/') || /[\\?#:\s\x00-\x1f\x7f]|%(?:2e|2f|5c|25)/i.test(path) ||
         !['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method) || !Number.isInteger(retries) ||
         retries < 0 || retries > 2 || (method !== 'GET' && retries) || (method === 'GET' && body !== undefined)) throw invalid()
     const url = new URL(path, base)
     if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname)) throw invalid()
     for (const record of [headers, query]) if (!record || typeof record !== 'object' || Array.isArray(record)) throw invalid()
     for (const [name, value] of Object.entries(query)) {
-      if (!['string', 'number', 'boolean'].includes(typeof value)) throw invalid()
+      if (typeof value !== 'string' && typeof value !== 'boolean' && (typeof value !== 'number' || !Number.isFinite(value))) throw invalid()
       url.searchParams.set(name, String(value))
     }
     const requestHeaders = new Headers({ accept: 'application/json' })

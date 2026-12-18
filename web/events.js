@@ -13,12 +13,16 @@ export function networkStatus() {
 }
 
 export async function onNetwork(event, callback) {
-  if (event !== 'change') throw new ShellError('INVALID_ARGUMENT', '未知网络事件')
+  if (event !== 'change' || typeof callback !== 'function') throw new ShellError('INVALID_ARGUMENT', '未知网络事件')
   if (hasMethod('ShellRuntime', 'getNetwork') && hasMethod('ShellRuntime', 'addListener')) {
     return listenAll('ShellRuntime', { network: callback })
   }
   const w = globalThis.window
-  const update = () => networkStatus().then(callback)
+  const update = () => {
+    void networkStatus().then(status => {
+      try { callback(status) } catch (error) { console.error('[appshell] network', error) }
+    }).catch(() => {})
+  }
   const stop = listen(w, ['online', 'offline'], update)
   const connection = w.navigator?.connection
   connection?.addEventListener?.('change', update)
@@ -29,6 +33,7 @@ export async function onNetwork(event, callback) {
 const launches = new WeakMap()
 const deliveredTaps = new WeakMap()
 async function subscribeLaunch(callback) {
+  if (typeof callback !== 'function') throw new ShellError('INVALID_ARGUMENT', '无效的事件回调')
   const w = globalThis.window
   if (!w) throw new ShellError('UNSUPPORTED', '没有窗口')
   let channel = launches.get(w)
@@ -48,10 +53,10 @@ async function subscribeLaunch(callback) {
       if (!listeners.size) return
       if (mobile) {
         const result = await nativeCall('ShellRuntime', 'takeLaunches')
-        for (const item of result.launches) emit(item)
+        for (const item of result?.launches ?? []) emit(item)
       } else if (desktop) {
         const result = await nativeCall('App', 'takeUrls')
-        for (const url of result.urls) emit({ source: 'deeplink', url })
+        for (const url of result?.urls ?? []) emit({ source: 'deeplink', url })
       }
     }
     const signal = () => {
@@ -70,9 +75,9 @@ async function subscribeLaunch(callback) {
     const start = async () => {
       if (mobile) stops.push(await listenAll('ShellRuntime', { launch: signal }))
       else if (desktop) stops.push(await listenAll('App', { url: signal }))
-      if (push) stops.push(await listenAll('Push', { opened }))
+      if (push && hasMethod('Push', 'addListener')) stops.push(await listenAll('Push', { opened }))
       await drain()
-      if (push) opened((await nativeCall('Push', 'getLaunchNotification')).notification)
+      if (push) opened((await nativeCall('Push', 'getLaunchNotification'))?.notification)
     }
     channel = { listeners, stops, started: Promise.resolve().then(start) }
     launches.set(w, channel)
@@ -82,19 +87,21 @@ async function subscribeLaunch(callback) {
   const stop = async () => {
     if (!channel.listeners.delete(listener) || channel.listeners.size) return
     launches.delete(w)
-    await Promise.all(channel.stops.map(remove => remove()))
+    await Promise.all(channel.stops.splice(0).map(remove => remove()))
   }
   try { await channel.started } catch (error) { await stop(); throw error }
   return stop
 }
 
 export async function onApp(event, callback) {
+  if (typeof callback !== 'function') throw new ShellError('INVALID_ARGUMENT', '无效的生命周期回调')
   if (event === 'launch') return subscribeLaunch(callback)
   if (!['pause', 'resume'].includes(event)) throw new ShellError('INVALID_ARGUMENT', '未知生命周期事件')
   return onActivity(active => { if (active === (event === 'resume')) callback() })
 }
 
 export async function onActivity(callback) {
+  if (typeof callback !== 'function') throw new ShellError('INVALID_ARGUMENT', '无效的活动回调')
   const doc = globalThis.window?.document
   let active = doc?.visibilityState !== 'hidden'
   const change = next => {

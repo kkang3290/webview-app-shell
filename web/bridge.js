@@ -55,8 +55,13 @@ export function hasMethod(plugin, method) {
   if (!Object.hasOwn(registry, plugin) || typeof registry[plugin]?.[method] !== 'function') return false
   if (registry === w?.appshell?.plugins) return w.appshell.platform !== 'harmony' || Boolean(harmonyShellInfo())
   // Capacitor 的动态代理对未知方法也可能返回函数，优先使用原生导出的列表。
-  const header = w?.Capacitor?.PluginHeaders?.find(item => item.name === plugin)
-  return !header || method === 'addListener' || Boolean(header.methods?.some(item => item.name === method))
+  const headers = w?.Capacitor?.PluginHeaders
+  if (Array.isArray(headers)) {
+    const header = headers.find(item => item?.name === plugin)
+    if (!header) return Object.hasOwn(registry[plugin], method)
+    return method === 'addListener' || Boolean(header.methods?.some(item => item?.name === method))
+  }
+  return true
 }
 
 export function requirePlugin(plugin, method) {
@@ -88,8 +93,11 @@ export async function invoke(run, { timeoutMs = 0, signal } = {}) {
 }
 
 // Electron IPC 只传递异常消息。仅把内置插件约定的完整消息还原成稳定错误码。
-const desktopCodes = new Set(['BUSY', 'CANCELLED', 'UNSUPPORTED', 'UNAVAILABLE', 'INVALID_ARGUMENT', 'INVALID_RESULT',
-  'TOO_LARGE', 'READ_FAILED', 'ALREADY_EXISTS', 'NOT_FOUND', 'FILE_ERROR', 'INVALID_STATE', 'DOWNLOAD_ERROR', 'STORAGE_ERROR'])
+const desktopCodes = new Set([
+  'BUSY', 'CANCELLED', 'UNSUPPORTED', 'UNAVAILABLE', 'INVALID_ARGUMENT', 'INVALID_RESULT',
+  'TOO_LARGE', 'READ_FAILED', 'ALREADY_EXISTS', 'NOT_FOUND', 'FILE_ERROR', 'INVALID_STATE',
+  'DOWNLOAD_ERROR', 'STORAGE_ERROR', 'HTTP_ERROR', 'INCOMPLETE', 'INVALID_RANGE',
+])
 
 export async function nativeCall(plugin, method, options, control) {
   try { return await invoke(() => requirePlugin(plugin, method)[method](options), control) }
@@ -111,7 +119,7 @@ export async function listenAll(plugin, handlers) {
     }
     return stop
   } catch (error) {
-    await stop()
+    await Promise.allSettled(handles.splice(0).map(handle => handle.remove()))
     throw asShellError(error)
   }
 }
